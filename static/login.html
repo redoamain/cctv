@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Login — Dahua NVR Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/login.js" defer></script>
+</head>
+<body>
+  <main class="login-shell">
+    <section class="login-card">
+      <div class="login-head">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </div>
+        <div>
+          <h1>Dahua NVR Monitor</h1>
+          <p>Masuk untuk mengakses live stream &amp; pengaturan.</p>
+        </div>
+      </div>
+
+      <form id="loginForm" class="login-form">
+        <div class="field">
+          <label for="username">Username</label>
+          <input id="username" name="username" class="input" type="text" autocomplete="username" required autofocus />
+        </div>
+
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" name="password" class="input" type="password" autocomplete="current-password" required />
+        </div>
+
+        <div id="loginError" class="feedback err hidden"></div>
+
+        <button id="btnLogin" class="btn btn-primary login-submit" type="submit">Masuk</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

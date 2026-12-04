@@ -1,0 +1,4 @@
+# Opsional: hanya diperlukan jika ingin menjalankan AI deteksi di backend 24/7 (AI_MODE=server).
+# Disarankan install di Python 3.11 virtualenv:
+#   python3.11 -m venv .venv && source .venv/bin/activate && pip install -r requirements-ai.txt
+ultralytics>=8.3.0

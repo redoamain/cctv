@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin &amp; Kamera — Dahua NVR</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/admin.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M23 7l-7 5 7 5V7z"></path>
+            <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+          </svg>
+        </div>
+        <div class="brand-title">
+          <strong>Dahua NVR Monitor</strong>
+          <span id="adminSubtitle">Panel Admin &amp; Konfigurasi</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Navigasi">
+        <a href="/" class="nav-tab">Monitor</a>
+        <a href="/admin" class="nav-tab active">Admin &amp; Kamera</a>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <div class="user-menu">
+        <span class="user-tag mono" id="userTag">-</span>
+        <button id="btnLogout" class="btn btn-ghost btn-sm" type="button">Keluar</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="admin-container">
+    <!-- Active NVR IP & Channel -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Koneksi NVR Aktif (IP &amp; Channel)</h2>
+        <span class="panel-sub" id="activeRtspLabel">-</span>
+      </div>
+      <div class="panel-body">
+        <form id="nvrForm">
+          <div class="form-grid">
+            <div class="field">
+              <label for="nvrIp">Alamat IP NVR</label>
+              <input id="nvrIp" class="input mono" type="text" placeholder="192.168.9.26" required />
+            </div>
+            <div class="field">
+              <label for="nvrPort">Port RTSP</label>
+              <input id="nvrPort" class="input mono" type="number" min="1" max="65535" value="554" required />
+            </div>
+            <div class="field">
+              <label for="nvrChannel">Channel Kamera</label>
+              <input id="nvrChannel" class="input mono" type="number" min="1" max="64" value="1" required />
+            </div>
+            <div class="field">
+              <label for="nvrSubtype">Kualitas Stream (Subtype)</label>
+              <select id="nvrSubtype" class="select">
+                <option value="1">1 — Sub Stream (Ringan)</option>
+                <option value="0">0 — Main Stream (HD)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="nvrUser">Username NVR</label>
+              <input id="nvrUser" class="input" type="text" value="admin" />
+            </div>
+            <div class="field">
+              <label for="nvrPass">Password NVR</label>
+              <input id="nvrPass" class="input" type="password" placeholder="Kosongkan jika tidak diubah" />
+              <span class="field-hint" id="nvrPassHint">Status: belum diatur</span>
+            </div>
+            <div class="field full">
+              <label class="control-check">
+                <input type="checkbox" id="demoMode" />
+                <span>Aktifkan Mode Simulasi (tanpa RTSP NVR asli)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button class="btn btn-primary" type="submit">Simpan &amp; Hubungkan Ulang</button>
+          </div>
+          <div id="nvrFeedback" class="feedback hidden"></div>
+        </form>
+      </div>
+    </section>
+
+    <!-- AI & Telegram Settings -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Deteksi AI &amp; Notifikasi Telegram</h2>
+      </div>
+      <div class="panel-body">
+        <form id="notifyForm">
+          <div class="form-grid">
+            <div class="field full">
+              <label for="aiMode">Mode AI</label>
+              <select id="aiMode" class="select">
+                <option value="server">Server (YOLOv8n 24/7 di Python)</option>
+                <option value="browser">Browser (COCO-SSD saat tab dibuka)</option>
+              </select>
+            </div>
+            <div class="field full">
+              <label for="tgToken">Telegram Bot Token</label>
+              <input id="tgToken" class="input mono" type="password" placeholder="Kosongkan jika tidak diubah" />
+              <span class="field-hint" id="tgTokenHint">Token: belum diisi</span>
+            </div>
+            <div class="field full">
+              <label for="tgChatId">Telegram Chat ID</label>
+              <input id="tgChatId" class="input mono" type="text" placeholder="-100xxxxxxxxxx atau ID user" />
+              <span class="field-hint">Untuk grup/supergroup Telegram gunakan awalan <code>-100</code>.</span>
+            </div>
+            <div class="field full">
+              <label class="control-check">
+                <input type="checkbox" id="tgScheduleEnabled" checked />
+                <span>Jadwalkan Notifikasi Telegram (Jam Aktif)</span>
+              </label>
+              <span class="field-hint" id="tgScheduleHint">Default 16:05 – 06:00 (lintas tengah malam).</span>
+            </div>
+            <div class="field">
+              <label for="tgStartTime">Jam Mulai</label>
+              <input id="tgStartTime" class="input mono" type="time" value="16:05" />
+            </div>
+            <div class="field">
+              <label for="tgEndTime">Jam Selesai</label>
+              <input id="tgEndTime" class="input mono" type="time" value="06:00" />
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button class="btn btn-primary" type="submit">Simpan Pengaturan</button>
+            <button id="btnTestTelegram" class="btn" type="button">Tes Kirim Telegram</button>
+          </div>
+          <div id="notifyFeedback" class="feedback hidden"></div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Saved Camera Presets -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Daftar Preset Kamera &amp; Channel</h2>
+        <span class="panel-sub">Tersimpan di SQLite</span>
+      </div>
+      <div class="panel-body">
+        <table class="camera-table">
+          <thead>
+            <tr>
+              <th>Nama</th>
+              <th>IP / CH</th>
+              <th>Status</th>
+              <th style="text-align:right">Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="cameraTableBody">
+            <tr><td colspan="4" class="empty-state">Memuat daftar kamera...</td></tr>
+          </tbody>
+        </table>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;" />
+
+        <form id="presetForm">
+          <input type="hidden" id="presetId" value="" />
+          <div class="form-grid">
+            <div class="field full">
+              <label for="presetName">Nama Preset Kamera</label>
+              <input id="presetName" class="input" type="text" placeholder="Contoh: Pintu Depan CH 1" required />
+            </div>
+            <div class="field">
+              <label for="presetIp">IP NVR</label>
+              <input id="presetIp" class="input mono" type="text" placeholder="192.168.9.26" required />
+            </div>
+            <div class="field">
+              <label for="presetChannel">Channel</label>
+              <input id="presetChannel" class="input mono" type="number" min="1" max="64" value="1" required />
+            </div>
+            <div class="field">
+              <label for="presetPort">Port RTSP</label>
+              <input id="presetPort" class="input mono" type="number" min="1" max="65535" value="554" required />
+            </div>
+            <div class="field">
+              <label for="presetSubtype">Subtype</label>
+              <select id="presetSubtype" class="select">
+                <option value="1">1 — Sub Stream</option>
+                <option value="0">0 — Main Stream</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="presetUser">User NVR</label>
+              <input id="presetUser" class="input" type="text" value="admin" />
+            </div>
+            <div class="field">
+              <label for="presetPass">Password NVR</label>
+              <input id="presetPass" class="input" type="password" placeholder="Password NVR" />
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button id="btnSavePreset" class="btn btn-primary" type="submit">Tambah Preset</button>
+            <button id="btnCancelPreset" class="btn btn-ghost hidden" type="button">Batal Edit</button>
+          </div>
+          <div id="presetFeedback" class="feedback hidden"></div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Account & SQLite Info -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Keamanan Akun &amp; Database</h2>
+        <span class="panel-sub mono" id="dbPathLabel">SQLite</span>
+      </div>
+      <div class="panel-body">
+        <form id="passwordForm">
+          <div class="form-grid">
+            <div class="field full">
+              <label for="currentPassword">Password Lama</label>
+              <input id="currentPassword" class="input" type="password" required />
+            </div>
+            <div class="field">
+              <label for="newPassword">Password Baru</label>
+              <input id="newPassword" class="input" type="password" minlength="6" required />
+            </div>
+            <div class="field">
+              <label for="confirmPassword">Ulangi Password Baru</label>
+              <input id="confirmPassword" class="input" type="password" minlength="6" required />
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button class="btn" type="submit">Ubah Password Admin</button>
+          </div>
+          <div id="passwordFeedback" class="feedback hidden"></div>
+        </form>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
