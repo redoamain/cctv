@@ -122,6 +122,17 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    endpoint TEXT UNIQUE NOT NULL,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -588,3 +599,47 @@ class Database:
     def clear_events(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM events")
+
+    # ------------------------------------------------------------------
+    # PWA Web Push Subscriptions
+    # ------------------------------------------------------------------
+    def upsert_push_subscription(
+        self,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+        user_id: int | None = None,
+        user_agent: str = "",
+    ) -> None:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_id, user_agent, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(endpoint) DO UPDATE SET
+                    p256dh = excluded.p256dh,
+                    auth = excluded.auth,
+                    user_id = excluded.user_id,
+                    user_agent = excluded.user_agent,
+                    updated_at = excluded.updated_at
+                """,
+                (endpoint, p256dh, auth, user_id, user_agent[:240], now, now),
+            )
+
+    def list_push_subscriptions(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, endpoint, p256dh, auth, user_id, user_agent, updated_at FROM push_subscriptions ORDER BY id DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_push_subscriptions(self) -> int:
+        with self._lock, self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0])
+
+    def delete_push_subscription(self, endpoint: str) -> None:
+        if not endpoint:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))

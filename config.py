@@ -151,6 +151,7 @@ DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
     "confidence_threshold": 0.45,
     "cooldown_seconds": 10,
     "sound_alert": True,
+    "pwa_enabled": True,
     "telegram_enabled": True,
     "telegram_schedule_enabled": True,
     "telegram_start_time": "16:05",
@@ -229,6 +230,8 @@ class RuntimeConfigStore:
             updated["zone_enabled"] = bool(patch["zone_enabled"])
         if "sound_alert" in patch:
             updated["sound_alert"] = bool(patch["sound_alert"])
+        if "pwa_enabled" in patch:
+            updated["pwa_enabled"] = bool(patch["pwa_enabled"])
         if "telegram_enabled" in patch:
             updated["telegram_enabled"] = bool(patch["telegram_enabled"])
         if "telegram_schedule_enabled" in patch:

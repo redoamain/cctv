@@ -3,8 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#13151a" />
   <title>Admin &amp; Kamera — Dahua NVR</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="/static/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png" />
   <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/pwa.js" defer></script>
   <script src="/static/admin.js" defer></script>
 </head>
 <body>
@@ -88,6 +93,25 @@
           </div>
           <div id="nvrFeedback" class="feedback hidden"></div>
         </form>
+      </div>
+    </section>
+
+    <!-- PWA Notification Settings -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Notifikasi PWA (Browser &amp; HP)</h2>
+        <span class="panel-sub" id="pwaAdminStatusLabel">Memeriksa...</span>
+      </div>
+      <div class="panel-body">
+        <p class="field-hint" style="margin-top:0" id="pwaAdminHint">
+          Aktifkan notifikasi PWA untuk menerima peringatan langsung di HP/Desktop tanpa Telegram.
+        </p>
+        <div class="form-actions">
+          <button id="btnAdminEnablePwa" class="btn btn-primary" type="button">Aktifkan Notif PWA di Perangkat Ini</button>
+          <button id="btnAdminTestPwa" class="btn" type="button">Tes Kirim Notif PWA</button>
+          <button id="btnAdminDisablePwa" class="btn btn-ghost" type="button">Nonaktifkan di Perangkat Ini</button>
+        </div>
+        <div id="pwaFeedback" class="feedback hidden"></div>
       </div>
     </section>
 

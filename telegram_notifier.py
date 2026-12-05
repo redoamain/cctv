@@ -3,11 +3,49 @@
 from __future__ import annotations
 
 import logging
+import ssl
 from pathlib import Path
 
 import aiohttp
 
+try:
+    import certifi
+except ImportError:  # pragma: no cover - optional fallback to system CA bundles
+    certifi = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
+
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+)
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Create an SSL context populated with certifi and system CA bundles.
+
+    Python builds with custom OpenSSL paths (such as aaPanel pyenv) may have
+    an empty or missing default CA location, causing valid chains that include
+    a self-signed root (like api.telegram.org) to fail verification.
+    """
+    ctx = ssl.create_default_context()
+    ca_candidates: list[str] = []
+    if certifi is not None:
+        ca_candidates.append(certifi.where())
+    ca_candidates.extend(_SYSTEM_CA_BUNDLES)
+
+    seen: set[str] = set()
+    for ca_path in ca_candidates:
+        if not ca_path or ca_path in seen:
+            continue
+        seen.add(ca_path)
+        if Path(ca_path).is_file():
+            try:
+                ctx.load_verify_locations(cafile=ca_path)
+            except (OSError, ssl.SSLError) as exc:
+                logger.debug("Skipping CA bundle %s: %s", ca_path, exc)
+    return ctx
 
 
 async def send_telegram_alert_detailed(
@@ -24,7 +62,12 @@ async def send_telegram_alert_detailed(
     timeout = aiohttp.ClientTimeout(total=15)
 
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        connector = aiohttp.TCPConnector(ssl=_build_ssl_context())
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            trust_env=True,
+        ) as session:
             if image_path and image_path.exists():
                 form = aiohttp.FormData()
                 form.add_field("chat_id", chat_id)

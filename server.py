@@ -28,6 +28,7 @@ from db import Database
 from detector import ServerPersonDetector
 from event_store import EventStore
 from geometry import filter_intruding_boxes
+from push_notifier import WEBPUSH_CRYPTO_AVAILABLE, get_or_create_vapid_keys, send_webpush_to_all
 from stream_manager import StreamManager
 from telegram_notifier import send_telegram_alert, send_telegram_alert_detailed
 
@@ -40,7 +41,14 @@ logger = logging.getLogger("cctv-server")
 STATIC_DIR = BASE_DIR / "static"
 SESSION_COOKIE_NAME = "cctv_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
-PUBLIC_EXACT_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/health"}
+PUBLIC_EXACT_PATHS = {
+    "/login",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/health",
+    "/manifest.webmanifest",
+    "/sw.js",
+}
 
 @dataclass
 class AppState:
@@ -169,6 +177,8 @@ def create_app(
     app.router.add_post("/api/auth/logout", handle_auth_logout)
     app.router.add_get("/api/auth/me", handle_auth_me)
     app.router.add_get("/api/health", handle_health)
+    app.router.add_get("/manifest.webmanifest", handle_manifest)
+    app.router.add_get("/sw.js", handle_service_worker)
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/admin", handle_admin_page)
@@ -180,6 +190,10 @@ def create_app(
     app.router.add_get("/api/events", handle_get_events)
     app.router.add_post("/api/events", handle_post_event)
     app.router.add_delete("/api/events", handle_delete_events)
+    app.router.add_get("/api/push/status", handle_push_status)
+    app.router.add_post("/api/push/subscribe", handle_push_subscribe)
+    app.router.add_post("/api/push/unsubscribe", handle_push_unsubscribe)
+    app.router.add_post("/api/push/test", handle_push_test)
     app.router.add_get("/ws", handle_websocket)
 
     app.router.add_get("/api/admin/settings", handle_admin_get_settings)
@@ -309,6 +323,26 @@ async def _trigger_intrusion(
 
     await _broadcast_ws(app, {"type": "intrusion", "event": event, "boxes": intruding})
 
+    db = app[KEY_DB]
+    zone_note = "di dalam zona pantau" if current["zone_enabled"] else "di area kamera"
+
+    if current.get("pwa_enabled", True) and db.count_push_subscriptions() > 0:
+        push_payload = {
+            "title": f"PERINGATAN CCTV (Channel {cfg.nvr_channel})",
+            "body": (
+                f"Terdeteksi {event['person_count']} manusia {zone_note} · "
+                f"{event['display_time']} ({int(event['max_confidence'] * 100)}%)"
+            ),
+            "tag": f"cctv-intrusion-{event['id']}",
+            "icon": "/static/icons/icon-192.png",
+            "badge": "/static/icons/icon-192.png",
+            "image": event.get("snapshot_url", ""),
+            "url": "/",
+            "snapshot_url": event.get("snapshot_url", ""),
+            "requireInteraction": True,
+        }
+        asyncio.create_task(send_webpush_to_all(db, push_payload))
+
     if current.get("telegram_enabled") and cfg.telegram_bot_token and cfg.telegram_chat_id:
         schedule_on = bool(current.get("telegram_schedule_enabled", True))
         start_hhmm = str(current.get("telegram_start_time", "16:05"))
@@ -320,7 +354,6 @@ async def _trigger_intrusion(
                 end_hhmm,
             )
         else:
-            zone_note = "di dalam zona pantau" if current["zone_enabled"] else "di area kamera"
             caption = (
                 f"PERINGATAN CCTV (Channel {cfg.nvr_channel})\n"
                 f"Terdeteksi {event['person_count']} manusia {zone_note}.\n"
@@ -420,6 +453,24 @@ async def handle_health(_request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def handle_manifest(_request: web.Request) -> web.StreamResponse:
+    return web.FileResponse(
+        STATIC_DIR / "manifest.webmanifest",
+        headers={"Content-Type": "application/manifest+json; charset=utf-8"},
+    )
+
+
+async def handle_service_worker(_request: web.Request) -> web.StreamResponse:
+    return web.FileResponse(
+        STATIC_DIR / "sw.js",
+        headers={
+            "Content-Type": "application/javascript; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "Service-Worker-Allowed": "/",
+        },
+    )
+
+
 # ----------------------------------------------------------------------
 # Monitor Pages & Stream / Detection API
 # ----------------------------------------------------------------------
@@ -481,6 +532,9 @@ async def handle_status(request: web.Request) -> web.Response:
             "telegram_start_time": start_time,
             "telegram_end_time": end_time,
             "telegram_in_schedule": in_schedule,
+            "pwa_enabled": bool(rc.get("pwa_enabled", True)),
+            "pwa_push_available": WEBPUSH_CRYPTO_AVAILABLE,
+            "pwa_subscription_count": db.count_push_subscriptions(),
             "event_count": len(events.list_events(limit=200)),
             "active_camera_id": int(active_cam_id) if active_cam_id.isdigit() else None,
             "cameras": cameras,
@@ -819,6 +873,79 @@ async def handle_admin_test_telegram(request: web.Request) -> web.Response:
     ok, detail = await send_telegram_alert_detailed(token, chat_id, caption)
     status_code = 200 if ok else 400
     return web.json_response({"ok": ok, "detail": detail}, status=status_code)
+
+
+async def handle_push_status(request: web.Request) -> web.Response:
+    db = request.app[KEY_DB]
+    rc = request.app[KEY_RUNTIME_CFG].get()
+    keys = get_or_create_vapid_keys(db)
+    return web.json_response(
+        {
+            "webpush_available": WEBPUSH_CRYPTO_AVAILABLE,
+            "vapid_public_key": keys[1] if keys else "",
+            "subscription_count": db.count_push_subscriptions(),
+            "pwa_enabled": bool(rc.get("pwa_enabled", True)),
+        }
+    )
+
+
+async def handle_push_subscribe(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"error": "Body JSON tidak valid"}, status=400)
+
+    endpoint = str(payload.get("endpoint", "")).strip()
+    keys = payload.get("keys") if isinstance(payload, dict) else None
+    p256dh = str(keys.get("p256dh", "")).strip() if isinstance(keys, dict) else ""
+    auth = str(keys.get("auth", "")).strip() if isinstance(keys, dict) else ""
+    if not endpoint or not p256dh or not auth:
+        return web.json_response({"error": "Data PushSubscription tidak lengkap"}, status=400)
+
+    db = request.app[KEY_DB]
+    user = request[REQ_USER]
+    user_agent = request.headers.get("User-Agent", "")
+    db.upsert_push_subscription(
+        endpoint=endpoint,
+        p256dh=p256dh,
+        auth=auth,
+        user_id=user["id"],
+        user_agent=user_agent,
+    )
+    return web.json_response(
+        {"ok": True, "subscription_count": db.count_push_subscriptions()}
+    )
+
+
+async def handle_push_unsubscribe(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    endpoint = str(payload.get("endpoint", "")).strip() if isinstance(payload, dict) else ""
+    db = request.app[KEY_DB]
+    if endpoint:
+        db.delete_push_subscription(endpoint)
+    return web.json_response(
+        {"ok": True, "subscription_count": db.count_push_subscriptions()}
+    )
+
+
+async def handle_push_test(request: web.Request) -> web.Response:
+    cur = request.app[KEY_STATE].settings
+    db = request.app[KEY_DB]
+    payload = {
+        "title": f"Uji Notifikasi PWA · CH {cur.nvr_channel}",
+        "body": f"Koneksi notifikasi PWA berhasil untuk NVR {cur.nvr_ip} (Channel {cur.nvr_channel}).",
+        "tag": "cctv-pwa-test",
+        "icon": "/static/icons/icon-192.png",
+        "badge": "/static/icons/icon-192.png",
+        "url": "/",
+        "requireInteraction": False,
+    }
+    result = await send_webpush_to_all(db, payload)
+    status_code = 200 if result["ok"] else 400
+    return web.json_response(result, status=status_code)
 
 
 async def handle_admin_change_password(request: web.Request) -> web.Response:

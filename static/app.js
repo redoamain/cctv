@@ -14,7 +14,9 @@
     streamBadge: document.getElementById("streamBadge"),
     aiBadge: document.getElementById("aiBadge"),
     fpsBadge: document.getElementById("fpsBadge"),
+    pwaBadge: document.getElementById("pwaBadge"),
     telegramBadge: document.getElementById("telegramBadge"),
+    btnInstallPwa: document.getElementById("btnInstallPwa"),
     userTag: document.getElementById("userTag"),
     btnLogout: document.getElementById("btnLogout"),
     alertBanner: document.getElementById("alertBanner"),
@@ -26,9 +28,12 @@
     btnCancelZone: document.getElementById("btnCancelZone"),
     btnResetZone: document.getElementById("btnResetZone"),
     btnTestSound: document.getElementById("btnTestSound"),
+    btnEnablePwa: document.getElementById("btnEnablePwa"),
     btnClearEvents: document.getElementById("btnClearEvents"),
     chkZoneEnabled: document.getElementById("chkZoneEnabled"),
     chkSoundAlert: document.getElementById("chkSoundAlert"),
+    chkPwaEnabled: document.getElementById("chkPwaEnabled"),
+    pwaControlDesc: document.getElementById("pwaControlDesc"),
     chkTelegramEnabled: document.getElementById("chkTelegramEnabled"),
     telegramScheduleDesc: document.getElementById("telegramScheduleDesc"),
     rangeConf: document.getElementById("rangeConf"),
@@ -49,8 +54,10 @@
     confidence_threshold: 0.45,
     cooldown_seconds: 10,
     sound_alert: true,
+    pwa_enabled: true,
     telegram_enabled: true,
   };
+  let deferredInstallPrompt = null;
 
   let aiMode = "browser";
   let serverFallbackWarning = "";
@@ -199,6 +206,9 @@
   function syncControlsFromConfig() {
     els.chkZoneEnabled.checked = Boolean(config.zone_enabled);
     els.chkSoundAlert.checked = Boolean(config.sound_alert);
+    if (els.chkPwaEnabled) {
+      els.chkPwaEnabled.checked = config.pwa_enabled !== false;
+    }
     els.chkTelegramEnabled.checked = Boolean(config.telegram_enabled);
     if (els.telegramScheduleDesc) {
       if (config.telegram_schedule_enabled === false) {
@@ -540,6 +550,7 @@
         els.telegramBadge.textContent = "TG: SIAP";
         els.telegramBadge.className = "status-text ok";
       }
+      updatePwaUi(st);
     } catch (err) {
       if (err && err.message === "Unauthorized") return;
       lastStreamState = "offline";
@@ -560,6 +571,20 @@
         if (data.type === "intrusion") {
           playAlertSound();
           showAlertBanner(data.event?.display_time);
+          if (config.pwa_enabled !== false && window.cctvPwa && data.event) {
+            const ev = data.event;
+            const zoneNote = config.zone_enabled ? "di dalam zona pantau" : "di area kamera";
+            window.cctvPwa
+              .showNotification({
+                title: `PERINGATAN CCTV (Channel ${ev.channel || "-"})`,
+                body: `Terdeteksi ${ev.person_count || 1} manusia ${zoneNote} · ${ev.display_time || ""} (${Math.round((ev.max_confidence || 0) * 100)}%)`,
+                tag: `cctv-intrusion-${ev.id}`,
+                image: ev.snapshot_url || "",
+                url: "/",
+                requireInteraction: true,
+              })
+              .catch(() => {});
+          }
           fetchEvents();
         } else if (data.type === "detections" && aiMode === "server") {
           currentBoxes = (data.boxes || []).map((b) => ({
@@ -619,12 +644,106 @@
   );
   els.btnTestSound.addEventListener("click", playAlertSound);
 
+  function updatePwaUi(st = null) {
+    const pwaOn = config.pwa_enabled !== false;
+    const perm = window.cctvPwa ? window.cctvPwa.getPermissionState() : "unsupported";
+    const subCount = st && typeof st.pwa_subscription_count === "number" ? st.pwa_subscription_count : null;
+
+    if (!pwaOn) {
+      els.pwaBadge.textContent = "PWA: OFF";
+      els.pwaBadge.className = "status-text";
+      els.btnEnablePwa.textContent = "Aktifkan Notif PWA";
+      els.btnEnablePwa.className = "btn btn-ghost btn-sm";
+      if (els.pwaControlDesc) els.pwaControlDesc.textContent = "Notifikasi PWA dinonaktifkan.";
+      return;
+    }
+
+    if (perm === "granted") {
+      els.pwaBadge.textContent = subCount && subCount > 0 ? `PWA: AKTIF (${subCount})` : "PWA: AKTIF";
+      els.pwaBadge.className = "status-text ok";
+      els.btnEnablePwa.textContent = "Tes Notif PWA";
+      els.btnEnablePwa.className = "btn btn-ghost btn-sm";
+      if (els.pwaControlDesc) {
+        els.pwaControlDesc.textContent =
+          subCount && subCount > 0
+            ? "Aktif (Push background + popup browser)."
+            : "Aktif (popup saat aplikasi/tab terbuka).";
+      }
+    } else if (perm === "denied") {
+      els.pwaBadge.textContent = "PWA: BLOKIR";
+      els.pwaBadge.className = "status-text err";
+      els.btnEnablePwa.textContent = "Notif Diblokir";
+      els.btnEnablePwa.className = "btn btn-danger btn-sm";
+      if (els.pwaControlDesc) {
+        els.pwaControlDesc.textContent = "Izin diblokir di browser. Buka izin situs untuk mengaktifkan.";
+      }
+    } else if (perm === "unsupported") {
+      els.pwaBadge.textContent = "PWA: N/A";
+      els.pwaBadge.className = "status-text";
+      els.btnEnablePwa.classList.add("hidden");
+    } else {
+      els.pwaBadge.textContent = "PWA: IZINKAN";
+      els.pwaBadge.className = "status-text warn";
+      els.btnEnablePwa.textContent = "Aktifkan Notif PWA";
+      els.btnEnablePwa.className = "btn btn-primary btn-sm";
+      if (els.pwaControlDesc) els.pwaControlDesc.textContent = "Klik 'Aktifkan Notif PWA' untuk izin.";
+    }
+  }
+
+  els.btnEnablePwa.addEventListener("click", async () => {
+    if (!window.cctvPwa) return;
+    els.btnEnablePwa.disabled = true;
+    try {
+      if (window.cctvPwa.getPermissionState() === "granted") {
+        const res = await window.cctvPwa.testNotification();
+        if (!res.ok) alert(res.detail);
+      } else {
+        const res = await window.cctvPwa.enablePushNotifications();
+        if (!res.ok) {
+          alert(res.detail);
+        } else if (config.pwa_enabled === false) {
+          await saveConfig({ pwa_enabled: true });
+        }
+      }
+      await refreshStatus();
+    } finally {
+      els.btnEnablePwa.disabled = false;
+    }
+  });
+
+  window.addEventListener("beforeinstallprompt", (evt) => {
+    evt.preventDefault();
+    deferredInstallPrompt = evt;
+    els.btnInstallPwa.classList.remove("hidden");
+  });
+
+  window.addEventListener("appinstalled", () => {
+    deferredInstallPrompt = null;
+    els.btnInstallPwa.classList.add("hidden");
+  });
+
+  els.btnInstallPwa.addEventListener("click", async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice.catch(() => {});
+    deferredInstallPrompt = null;
+    els.btnInstallPwa.classList.add("hidden");
+  });
+
   els.chkZoneEnabled.addEventListener("change", () =>
     saveConfig({ zone_enabled: els.chkZoneEnabled.checked })
   );
   els.chkSoundAlert.addEventListener("change", () =>
     saveConfig({ sound_alert: els.chkSoundAlert.checked })
   );
+  els.chkPwaEnabled.addEventListener("change", async () => {
+    const on = els.chkPwaEnabled.checked;
+    if (on && window.cctvPwa && window.cctvPwa.getPermissionState() !== "granted") {
+      await window.cctvPwa.enablePushNotifications();
+    }
+    await saveConfig({ pwa_enabled: on });
+    updatePwaUi();
+  });
   els.chkTelegramEnabled.addEventListener("change", () =>
     saveConfig({ telegram_enabled: els.chkTelegramEnabled.checked })
   );
@@ -666,11 +785,16 @@
   });
 
   async function init() {
+    if (window.cctvPwa) {
+      await window.cctvPwa.registerServiceWorker();
+      await window.cctvPwa.syncExistingSubscription().catch(() => {});
+    }
     const cfgResp = await apiFetch("/api/config");
     if (cfgResp.ok) {
       config = await cfgResp.json();
       syncControlsFromConfig();
     }
+    updatePwaUi();
     await refreshStatus();
     await fetchEvents();
     connectWebSocket();

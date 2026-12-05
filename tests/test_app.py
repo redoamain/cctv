@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -24,8 +25,15 @@ from config import (
 from db import Database
 from event_store import EventStore
 from geometry import box_enters_zone, filter_intruding_boxes, point_in_polygon
+from push_notifier import (
+    WEBPUSH_CRYPTO_AVAILABLE,
+    encrypt_webpush_payload,
+    get_or_create_vapid_keys,
+    send_webpush_to_all,
+)
 from server import create_app
 from stream_manager import StreamManager, render_demo_frame
+from telegram_notifier import _build_ssl_context, send_telegram_alert_detailed
 
 
 class TestConfigAndGeometry(unittest.TestCase):
@@ -420,6 +428,78 @@ class TestServerIntegration(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
 
+    async def test_pwa_manifest_service_worker_and_push_flow(self) -> None:
+        # Manifest and service worker are publicly fetchable for PWA install/updates
+        manifest_resp = await self.client.get("/manifest.webmanifest")
+        self.assertEqual(manifest_resp.status, 200)
+        manifest = json.loads(await manifest_resp.text())
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertTrue(any(ic["sizes"] == "192x192" for ic in manifest["icons"]))
+
+        sw_resp = await self.client.get("/sw.js")
+        self.assertEqual(sw_resp.status, 200)
+        self.assertEqual(sw_resp.headers.get("Service-Worker-Allowed"), "/")
+        self.assertIn("showNotification", await sw_resp.text())
+
+        await self._login()
+        await asyncio.sleep(0.25)
+
+        st_resp = await self.client.get("/api/push/status")
+        self.assertEqual(st_resp.status, 200)
+        st = await st_resp.json()
+        self.assertTrue(st["pwa_enabled"])
+        self.assertEqual(st["subscription_count"], 0)
+
+        sub_payload = {
+            "endpoint": "https://fcm.googleapis.com/fcm/send/test-sub-1",
+            "keys": {"p256dh": "BTestKey123", "auth": "TestAuth123"},
+        }
+        sub_resp = await self.client.post("/api/push/subscribe", json=sub_payload)
+        self.assertEqual(sub_resp.status, 200)
+        self.assertEqual((await sub_resp.json())["subscription_count"], 1)
+
+        with patch(
+            "server.send_webpush_to_all",
+            new_callable=AsyncMock,
+            return_value={"ok": True, "sent": 1, "failed": 0, "removed": 0, "detail": "OK"},
+        ) as mock_push:
+            test_resp = await self.client.post("/api/push/test")
+            self.assertEqual(test_resp.status, 200)
+            mock_push.assert_called_once()
+
+        # Intrusion triggers PWA Web Push when pwa_enabled is True
+        with patch(
+            "server.send_webpush_to_all",
+            new_callable=AsyncMock,
+            return_value={"ok": True, "sent": 1, "failed": 0, "removed": 0, "detail": "OK"},
+        ) as mock_push:
+            ev_resp = await self.client.post(
+                "/api/events",
+                json={"boxes": [{"box": [0.42, 0.35, 0.58, 0.85], "score": 0.91}]},
+            )
+            self.assertTrue((await ev_resp.json())["recorded"])
+            await asyncio.sleep(0.05)
+            mock_push.assert_called_once()
+
+        # Disabling pwa_enabled suppresses Web Push on intrusion
+        await self.client.post("/api/config", json={"pwa_enabled": False, "cooldown_seconds": 1})
+        await asyncio.sleep(1.05)
+        with patch("server.send_webpush_to_all", new_callable=AsyncMock) as mock_push:
+            ev_resp2 = await self.client.post(
+                "/api/events",
+                json={"boxes": [{"box": [0.42, 0.35, 0.58, 0.85], "score": 0.92}]},
+            )
+            self.assertTrue((await ev_resp2.json())["recorded"])
+            await asyncio.sleep(0.05)
+            mock_push.assert_not_called()
+
+        unsub_resp = await self.client.post(
+            "/api/push/unsubscribe",
+            json={"endpoint": sub_payload["endpoint"]},
+        )
+        self.assertEqual(unsub_resp.status, 200)
+        self.assertEqual((await unsub_resp.json())["subscription_count"], 0)
+
 
 class TestDemoRenderer(unittest.TestCase):
     def test_render_demo_frame_returns_jpeg(self) -> None:
@@ -434,6 +514,96 @@ class TestStreamManager(unittest.IsolatedAsyncioTestCase):
         with patch("stream_manager.shutil.which", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "ffmpeg"):
                 await mgr._read_rtsp_once()
+
+
+class TestTelegramNotifier(unittest.IsolatedAsyncioTestCase):
+    def test_build_ssl_context_loads_ca_bundles(self) -> None:
+        ctx = _build_ssl_context()
+        self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        self.assertGreater(len(ctx.get_ca_certs()), 0)
+
+    async def test_send_telegram_uses_ssl_connector_and_trust_env(self) -> None:
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_post_ctx = AsyncMock()
+        mock_post_ctx.__aenter__.return_value = mock_resp
+
+        mock_session = MagicMock()
+        mock_session.post.return_value = mock_post_ctx
+        mock_session_ctx = AsyncMock()
+        mock_session_ctx.__aenter__.return_value = mock_session
+
+        with patch("telegram_notifier.aiohttp.ClientSession", return_value=mock_session_ctx) as cls_mock:
+            ok, detail = await send_telegram_alert_detailed("123:ABC", "999", "Test alert")
+
+        self.assertTrue(ok)
+        self.assertIn("berhasil", detail)
+        kwargs = cls_mock.call_args.kwargs
+        self.assertTrue(kwargs["trust_env"])
+        self.assertIsNotNone(kwargs["connector"])
+        self.assertIsInstance(kwargs["connector"]._ssl, ssl.SSLContext)
+        await kwargs["connector"].close()
+
+
+class TestPushNotifier(unittest.IsolatedAsyncioTestCase):
+    async def test_send_webpush_handles_no_subscriptions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(Path(tmpdir) / "cctv.db")
+            res = await send_webpush_to_all(db, {"title": "Test", "body": "Body"})
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["sent"], 0)
+
+    @unittest.skipUnless(WEBPUSH_CRYPTO_AVAILABLE, "cryptography package not installed in this Python")
+    async def test_vapid_generation_encryption_and_410_cleanup(self) -> None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        import base64
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(Path(tmpdir) / "cctv.db")
+            keys1 = get_or_create_vapid_keys(db)
+            keys2 = get_or_create_vapid_keys(db)
+            self.assertIsNotNone(keys1)
+            self.assertEqual(keys1, keys2)
+
+            ua_priv = ec.generate_private_key(ec.SECP256R1())
+            ua_pub = ua_priv.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+            p256dh = base64.urlsafe_b64encode(ua_pub).rstrip(b"=").decode("ascii")
+            auth = base64.urlsafe_b64encode(b"0123456789abcdef").rstrip(b"=").decode("ascii")
+
+            encrypted = encrypt_webpush_payload(b'{"title":"CCTV"}', p256dh, auth)
+            self.assertGreater(len(encrypted), 86)
+
+            db.upsert_push_subscription("https://fcm.googleapis.com/fcm/send/ok", p256dh, auth)
+            db.upsert_push_subscription("https://fcm.googleapis.com/fcm/send/gone", p256dh, auth)
+
+            resp_ok = AsyncMock()
+            resp_ok.status = 201
+            resp_gone = AsyncMock()
+            resp_gone.status = 410
+
+            def _fake_post(url: str, **_kwargs):
+                ctx = AsyncMock()
+                ctx.__aenter__.return_value = resp_gone if url.endswith("/gone") else resp_ok
+                return ctx
+
+            mock_session = MagicMock()
+            mock_session.post.side_effect = _fake_post
+            mock_session_ctx = AsyncMock()
+            mock_session_ctx.__aenter__.return_value = mock_session
+
+            with patch("push_notifier.aiohttp.ClientSession", return_value=mock_session_ctx):
+                res = await send_webpush_to_all(db, {"title": "CCTV", "body": "Intrusi"})
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["sent"], 1)
+            self.assertEqual(res["removed"], 1)
+            self.assertEqual(db.count_push_subscriptions(), 1)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,12 @@
     tgScheduleHint: document.getElementById("tgScheduleHint"),
     btnTestTelegram: document.getElementById("btnTestTelegram"),
     notifyFeedback: document.getElementById("notifyFeedback"),
+    pwaAdminStatusLabel: document.getElementById("pwaAdminStatusLabel"),
+    pwaAdminHint: document.getElementById("pwaAdminHint"),
+    btnAdminEnablePwa: document.getElementById("btnAdminEnablePwa"),
+    btnAdminTestPwa: document.getElementById("btnAdminTestPwa"),
+    btnAdminDisablePwa: document.getElementById("btnAdminDisablePwa"),
+    pwaFeedback: document.getElementById("pwaFeedback"),
     cameraTableBody: document.getElementById("cameraTableBody"),
     presetForm: document.getElementById("presetForm"),
     presetId: document.getElementById("presetId"),
@@ -359,7 +365,69 @@
     window.location.href = "/login";
   });
 
+  async function refreshPwaAdminStatus() {
+    if (!window.cctvPwa) return;
+    const perm = window.cctvPwa.getPermissionState();
+    const st = await window.cctvPwa.getPushStatus().catch(() => null);
+    const sub = await window.cctvPwa.getCurrentSubscription().catch(() => null);
+    const count = st ? st.subscription_count : 0;
+    const webpushReady = st ? st.webpush_available : false;
+
+    if (perm === "granted") {
+      els.pwaAdminStatusLabel.textContent = sub
+        ? `Aktif · ${count} perangkat terdaftar`
+        : "Aktif (tab terbuka)";
+    } else if (perm === "denied") {
+      els.pwaAdminStatusLabel.textContent = "Diblokir browser";
+    } else {
+      els.pwaAdminStatusLabel.textContent = "Belum diaktifkan";
+    }
+
+    if (!webpushReady) {
+      els.pwaAdminHint.textContent =
+        "Notifikasi PWA saat tab/app terbuka siap digunakan. Untuk background push saat app tertutup, install paket Python 'cryptography'.";
+    } else {
+      els.pwaAdminHint.textContent =
+        "Web Push VAPID siap. Install aplikasi lewat menu browser ('Install app' / 'Add to Home Screen') lalu aktifkan notifikasi di perangkat Anda.";
+    }
+  }
+
+  els.btnAdminEnablePwa.addEventListener("click", async () => {
+    if (!window.cctvPwa) return;
+    els.btnAdminEnablePwa.disabled = true;
+    try {
+      const res = await window.cctvPwa.enablePushNotifications();
+      showFeedback(els.pwaFeedback, res.ok, res.detail);
+      await refreshPwaAdminStatus();
+    } finally {
+      els.btnAdminEnablePwa.disabled = false;
+    }
+  });
+
+  els.btnAdminTestPwa.addEventListener("click", async () => {
+    if (!window.cctvPwa) return;
+    els.btnAdminTestPwa.disabled = true;
+    try {
+      const res = await window.cctvPwa.testNotification();
+      showFeedback(els.pwaFeedback, res.ok, res.detail);
+      await refreshPwaAdminStatus();
+    } finally {
+      els.btnAdminTestPwa.disabled = false;
+    }
+  });
+
+  els.btnAdminDisablePwa.addEventListener("click", async () => {
+    if (!window.cctvPwa) return;
+    await window.cctvPwa.disablePushNotifications();
+    showFeedback(els.pwaFeedback, true, "Langganan Web Push untuk perangkat ini dinonaktifkan.");
+    await refreshPwaAdminStatus();
+  });
+
   async function init() {
+    if (window.cctvPwa) {
+      await window.cctvPwa.registerServiceWorker();
+      await window.cctvPwa.syncExistingSubscription().catch(() => {});
+    }
     const meResp = await apiFetch("/api/auth/me");
     if (meResp.ok) {
       const me = await meResp.json();
@@ -367,6 +435,7 @@
     }
     await loadSettings();
     await loadCameras();
+    await refreshPwaAdminStatus();
     resetPresetForm();
   }
 

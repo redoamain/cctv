@@ -3,10 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#13151a" />
   <title>Dahua NVR — Monitor</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="/static/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png" />
   <link rel="stylesheet" href="/static/styles.css" />
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js" defer></script>
+  <script src="/static/pwa.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -46,8 +51,12 @@
         <span class="divider-v"></span>
         <span class="status-text" id="aiBadge">AI: -</span>
         <span class="divider-v"></span>
+        <span class="status-text" id="pwaBadge">PWA: -</span>
+        <span class="divider-v"></span>
         <span class="status-text" id="telegramBadge">TG: -</span>
       </div>
+
+      <button id="btnInstallPwa" class="btn btn-primary btn-sm hidden" type="button">Install App</button>
 
       <div class="user-menu">
         <span class="user-tag mono" id="userTag">-</span>
@@ -80,6 +89,7 @@
           <button id="btnCancelZone" class="btn btn-ghost btn-sm hidden" type="button">Batal</button>
           <button id="btnResetZone" class="btn btn-ghost btn-sm" type="button">Reset Zona</button>
           <button id="btnTestSound" class="btn btn-ghost btn-sm" type="button">Tes Audio</button>
+          <button id="btnEnablePwa" class="btn btn-primary btn-sm" type="button">Aktifkan Notif PWA</button>
         </div>
       </div>
 
@@ -109,6 +119,14 @@
             <span>Alarm Audio Browser</span>
           </span>
           <span class="control-desc">Putar nada peringatan saat intrusi.</span>
+        </label>
+
+        <label class="control-cell">
+          <span class="control-check">
+            <input type="checkbox" id="chkPwaEnabled" checked />
+            <span>Notifikasi PWA</span>
+          </span>
+          <span class="control-desc" id="pwaControlDesc">Popup notifikasi browser / HP.</span>
         </label>
 
         <label class="control-cell">
