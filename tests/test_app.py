@@ -42,6 +42,7 @@ from push_notifier import (
     get_or_create_vapid_keys,
     send_webpush_to_all,
 )
+from rtsp_client import RtspAuthProxy, probe_rtsp_endpoint, redact_rtsp_credentials
 from server import create_app
 from stream_manager import StreamManager, render_demo_frame
 from telegram_notifier import _build_ssl_context, send_telegram_alert_detailed
@@ -743,6 +744,51 @@ class TestServerIntegration(unittest.IsolatedAsyncioTestCase):
         hide1 = await self.client.post(f"/api/cameras/{cam1_id}/grid", json={"show_in_grid": False})
         self.assertEqual(hide1.status, 400)
 
+    async def test_admin_nvr_test_rtsp_endpoint(self) -> None:
+        await self._login()
+        with patch(
+            "server.probe_rtsp_endpoint",
+            new_callable=AsyncMock,
+            return_value={
+                "ok": True,
+                "auth_ok": True,
+                "status_code": 200,
+                "detail": "Koneksi RTSP ke 192.168.9.27:554 berhasil (200 OK).",
+            },
+        ) as mock_probe:
+            resp = await self.client.post(
+                "/api/admin/nvr/test-rtsp",
+                json={
+                    "nvr_ip": "192.168.9.27",
+                    "nvr_rtsp_port": 554,
+                    "nvr_channel": 1,
+                    "nvr_subtype": 1,
+                    "nvr_user": "admin",
+                    "nvr_pass": "admincp16",
+                },
+            )
+            self.assertEqual(resp.status, 200)
+            data = await resp.json()
+            self.assertTrue(data["ok"])
+            self.assertIn("192.168.9.27:554", mock_probe.call_args.args[0])
+
+        with patch(
+            "server.probe_rtsp_endpoint",
+            new_callable=AsyncMock,
+            return_value={
+                "ok": False,
+                "auth_ok": False,
+                "status_code": 401,
+                "detail": "NVR menolak username/password (401 Unauthorized).",
+            },
+        ):
+            bad_resp = await self.client.post(
+                "/api/admin/nvr/test-rtsp",
+                json={"nvr_ip": "192.168.9.27", "nvr_user": "admin", "nvr_pass": "wrong"},
+            )
+            self.assertEqual(bad_resp.status, 400)
+            self.assertFalse((await bad_resp.json())["ok"])
+
 
 class TestDemoRenderer(unittest.TestCase):
     def test_render_demo_frame_returns_jpeg(self) -> None:
@@ -902,6 +948,123 @@ class TestNvrClock(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(time_str, "2026-12-07 08:45:12")
         self.assertEqual(call_count, 2)
+
+
+class TestRtspClientAndProxy(unittest.IsolatedAsyncioTestCase):
+    def test_redact_rtsp_credentials(self) -> None:
+        raw = "Error opening rtsp://admin:admincp16@192.168.9.27:554/cam/realmonitor?channel=1"
+        redacted = redact_rtsp_credentials(raw)
+        self.assertNotIn("admincp16", redacted)
+        self.assertIn("rtsp://admin:***@192.168.9.27:554", redacted)
+
+    async def test_probe_and_proxy_with_sha256_digest_rtsp_server(self) -> None:
+        import hashlib
+
+        realm = "DahuaNVR"
+        nonce = "testnonce42"
+
+        def _expected_auth(method: str, uri: str, nc: str, cnonce: str) -> str:
+            ha1 = hashlib.sha256(f"admin:{realm}:admincp16".encode()).hexdigest()
+            ha2 = hashlib.sha256(f"{method}:{uri}".encode()).hexdigest()
+            return hashlib.sha256(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}".encode()).hexdigest()
+
+        async def _mock_rtsp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    try:
+                        head = await reader.readuntil(b"\r\n\r\n")
+                    except asyncio.IncompleteReadError:
+                        break
+                    lines = head.decode().split("\r\n")
+                    method, uri, _ = lines[0].split(" ", 2)
+                    hdrs = {}
+                    for ln in lines[1:]:
+                        if ":" in ln:
+                            k, v = ln.split(":", 1)
+                            hdrs[k.strip().lower()] = v.strip()
+                    cseq = hdrs.get("cseq", "1")
+                    auth_hdr = hdrs.get("authorization", "")
+                    parsed_auth = parse_digest_challenge(auth_hdr)
+                    ok = (
+                        bool(parsed_auth)
+                        and parsed_auth.get("username") == "admin"
+                        and parsed_auth.get("response")
+                        == _expected_auth(
+                            method,
+                            uri,
+                            parsed_auth.get("nc", ""),
+                            parsed_auth.get("cnonce", ""),
+                        )
+                    )
+                    if not ok:
+                        resp = (
+                            f"RTSP/1.0 401 Unauthorized\r\n"
+                            f"CSeq: {cseq}\r\n"
+                            f'WWW-Authenticate: Digest realm="{realm}", nonce="{nonce}", qop="auth", algorithm="SHA-256"\r\n\r\n'
+                        )
+                        writer.write(resp.encode())
+                        await writer.drain()
+                        continue
+
+                    if method == "DESCRIBE":
+                        sdp = b"v=0\r\nm=video 0 RTP/AVP 96\r\n"
+                        resp = (
+                            f"RTSP/1.0 200 OK\r\n"
+                            f"CSeq: {cseq}\r\n"
+                            f"Content-Type: application/sdp\r\n"
+                            f"Content-Length: {len(sdp)}\r\n\r\n"
+                        ).encode() + sdp
+                        writer.write(resp)
+                    elif method == "PLAY":
+                        resp = f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 12345\r\n\r\n".encode()
+                        writer.write(resp)
+                        # Send 1 interleaved RTP packet
+                        writer.write(b"\x24\x00\x00\x04TEST")
+                    else:
+                        writer.write(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n".encode())
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(_mock_rtsp, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+        try:
+            good_url = f"rtsp://admin:admincp16@127.0.0.1:{port}/cam/realmonitor?channel=1&subtype=1"
+            bad_url = f"rtsp://admin:wrongpass@127.0.0.1:{port}/cam/realmonitor?channel=1&subtype=1"
+
+            good_probe = await probe_rtsp_endpoint(good_url)
+            self.assertTrue(good_probe["ok"], good_probe)
+            self.assertTrue(good_probe["auth_ok"])
+            self.assertIn("SHA-256", good_probe["auth_scheme"])
+
+            bad_probe = await probe_rtsp_endpoint(bad_url)
+            self.assertFalse(bad_probe["ok"])
+            self.assertFalse(bad_probe["auth_ok"])
+            self.assertEqual(bad_probe["status_code"], 401)
+
+            proxy = RtspAuthProxy(good_url)
+            local_port = await proxy.start()
+            try:
+                r, w = await asyncio.open_connection("127.0.0.1", local_port)
+                try:
+                    for cseq, m in enumerate(("OPTIONS", "DESCRIBE", "SETUP", "PLAY"), start=1):
+                        req = f"{m} {proxy.local_rtsp_url} RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n"
+                        w.write(req.encode())
+                        await w.drain()
+                        head = await r.readuntil(b"\r\n\r\n")
+                        self.assertIn(b"200 OK", head)
+                        if m == "DESCRIBE":
+                            sdp = await r.readexactly(len(b"v=0\r\nm=video 0 RTP/AVP 96\r\n"))
+                            self.assertIn(b"m=video", sdp)
+                    pkt = await asyncio.wait_for(r.readexactly(8), timeout=2.0)
+                    self.assertEqual(pkt, b"\x24\x00\x00\x04TEST")
+                finally:
+                    w.close()
+            finally:
+                await proxy.stop()
+        finally:
+            srv.close()
+            await srv.wait_closed()
 
 
 if __name__ == "__main__":

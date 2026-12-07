@@ -40,6 +40,7 @@ from event_store import EventStore
 from geometry import filter_intruding_boxes
 from nvr_clock import fetch_dahua_nvr_time
 from push_notifier import WEBPUSH_CRYPTO_AVAILABLE, get_or_create_vapid_keys, send_webpush_to_all
+from rtsp_client import probe_rtsp_endpoint
 from stream_manager import StreamManager
 from telegram_notifier import send_telegram_alert, send_telegram_alert_detailed
 
@@ -300,6 +301,7 @@ def create_app(
     app.router.add_post("/api/admin/cameras", handle_admin_save_camera)
     app.router.add_post("/api/admin/cameras/{camera_id}/activate", handle_admin_activate_camera)
     app.router.add_delete("/api/admin/cameras/{camera_id}", handle_admin_delete_camera)
+    app.router.add_post("/api/admin/nvr/test-rtsp", handle_admin_test_rtsp)
     app.router.add_post("/api/admin/telegram/test", handle_admin_test_telegram)
     app.router.add_post("/api/admin/clock/sync-manual", handle_admin_clock_sync_manual)
     app.router.add_post("/api/admin/clock/sync-browser", handle_admin_clock_sync_browser)
@@ -1180,6 +1182,59 @@ async def handle_admin_delete_camera(request: web.Request) -> web.Response:
     await _sync_camera_streams(request.app)
     await _broadcast_ws(request.app, {"type": "cameras_updated"})
     return web.json_response({"ok": True})
+
+
+async def handle_admin_test_rtsp(request: web.Request) -> web.Response:
+    """Test RTSP connectivity and Digest/Basic authentication against an NVR."""
+    cur = request.app[KEY_STATE].settings
+    db = request.app[KEY_DB]
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    if not isinstance(payload, dict):
+        return web.json_response({"ok": False, "detail": "Body JSON tidak valid."}, status=400)
+
+    cam_record = None
+    raw_cam_id = payload.get("camera_id")
+    if raw_cam_id not in (None, ""):
+        try:
+            cam_record = db.get_camera(int(raw_cam_id), include_secret=True)
+        except (TypeError, ValueError):
+            cam_record = None
+
+    try:
+        nvr_ip = str(payload.get("nvr_ip", cur.nvr_ip)).strip()
+        if not nvr_ip:
+            return web.json_response({"ok": False, "detail": "IP NVR tidak boleh kosong."}, status=400)
+        nvr_rtsp_port = max(1, min(65535, int(payload.get("nvr_rtsp_port", cur.nvr_rtsp_port))))
+        nvr_channel = max(1, min(64, int(payload.get("nvr_channel", cur.nvr_channel))))
+        nvr_subtype = 0 if int(payload.get("nvr_subtype", cur.nvr_subtype)) == 0 else 1
+        nvr_user = str(payload.get("nvr_user", cur.nvr_user)).strip()
+    except (ValueError, TypeError):
+        return web.json_response(
+            {"ok": False, "detail": "Format port/channel/subtype tidak valid."},
+            status=400,
+        )
+
+    if "nvr_pass" in payload and str(payload["nvr_pass"]) != "":
+        nvr_pass = str(payload["nvr_pass"])
+    elif cam_record is not None:
+        nvr_pass = str(cam_record.get("nvr_pass", ""))
+    else:
+        nvr_pass = cur.nvr_pass
+
+    test_cfg = Settings(
+        nvr_ip=nvr_ip,
+        nvr_rtsp_port=nvr_rtsp_port,
+        nvr_channel=nvr_channel,
+        nvr_subtype=nvr_subtype,
+        nvr_user=nvr_user,
+        nvr_pass=nvr_pass,
+    )
+    result = await probe_rtsp_endpoint(test_cfg.build_rtsp_url())
+    return web.json_response(result, status=200 if result.get("ok") else 400)
 
 
 async def handle_admin_test_telegram(request: web.Request) -> web.Response:

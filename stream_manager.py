@@ -15,6 +15,8 @@ from typing import AsyncIterator, Callable
 
 from PIL import Image, ImageDraw
 
+from rtsp_client import RtspAuthProxy, probe_rtsp_endpoint, redact_rtsp_credentials
+
 logger = logging.getLogger(__name__)
 
 JPEG_SOI = b"\xff\xd8"
@@ -56,6 +58,7 @@ class StreamManager:
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._process: asyncio.subprocess.Process | None = None
+        self._use_auth_proxy: bool = False
 
     def start(self) -> None:
         if self._task is None:
@@ -86,6 +89,7 @@ class StreamManager:
         self._frame_event.clear()
         self._latest_frame = None
         self._frame_times.clear()
+        self._use_auth_proxy = False
         self.rtsp_url = rtsp_url
         self.demo_mode = demo_mode
         self.status = StreamStatus(state="demo" if demo_mode else "starting")
@@ -130,23 +134,50 @@ class StreamManager:
             return
 
         while not self._stop_event.is_set():
+            retry_delay = 3.0
             try:
-                await self._read_rtsp_once()
+                if self._use_auth_proxy:
+                    proxy = RtspAuthProxy(self.rtsp_url)
+                    await proxy.start()
+                    try:
+                        await self._read_rtsp_once(rtsp_input_url=proxy.local_rtsp_url)
+                    finally:
+                        await proxy.stop()
+                else:
+                    await self._read_rtsp_once()
+                    if (
+                        not self._stop_event.is_set()
+                        and self.status.state == "error"
+                        and "401 Unauthorized" in self.status.last_error
+                    ):
+                        probe = await probe_rtsp_endpoint(self.rtsp_url)
+                        if probe.get("auth_ok"):
+                            logger.info(
+                                "FFmpeg 401 pada RTSP; beralih otomatis ke RTSP Auth Proxy (%s).",
+                                probe.get("auth_scheme", "auth"),
+                            )
+                            self._use_auth_proxy = True
+                            continue
+                        if probe.get("detail"):
+                            self.status.last_error = probe["detail"]
+                        # Back off on 401 so NVR illegal-login lockout is not triggered.
+                        retry_delay = 15.0
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.status.state = "error"
-                self.status.last_error = str(exc)
-                logger.warning("Stream error: %s", exc)
+                self.status.last_error = redact_rtsp_credentials(str(exc))
+                logger.warning("Stream error: %s", self.status.last_error)
 
             if not self._stop_event.is_set():
                 self.status.state = "reconnecting"
-                await asyncio.sleep(3.0)
+                await asyncio.sleep(retry_delay)
 
-    async def _read_rtsp_once(self) -> None:
+    async def _read_rtsp_once(self, rtsp_input_url: str | None = None) -> None:
         if shutil.which("ffmpeg") is None:
             raise RuntimeError("ffmpeg belum terpasang di server (install: apt install -y ffmpeg)")
 
+        target_url = rtsp_input_url or self.rtsp_url
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -161,7 +192,7 @@ class StreamManager:
             "-flags",
             "low_delay",
             "-i",
-            self.rtsp_url,
+            target_url,
             "-vf",
             f"fps={self.target_fps},scale={self.output_width}:-2",
             "-f",
@@ -225,8 +256,9 @@ class StreamManager:
 
         if not self._stop_event.is_set():
             err_msg = bytes(stderr_tail).decode("utf-8", errors="replace").strip()
+            clean_err = redact_rtsp_credentials(err_msg) if err_msg else f"ffmpeg exited with code {rc}"
             self.status.state = "error"
-            self.status.last_error = err_msg or f"ffmpeg exited with code {rc}"
+            self.status.last_error = clean_err
             logger.warning("FFmpeg stopped (rc=%s): %s", rc, self.status.last_error)
 
     async def _run_demo_loop(self) -> None:

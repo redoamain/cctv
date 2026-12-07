@@ -14,6 +14,7 @@
     nvrPass: document.getElementById("nvrPass"),
     nvrPassHint: document.getElementById("nvrPassHint"),
     demoMode: document.getElementById("demoMode"),
+    btnTestNvrRtsp: document.getElementById("btnTestNvrRtsp"),
     nvrFeedback: document.getElementById("nvrFeedback"),
     notifyForm: document.getElementById("notifyForm"),
     aiMode: document.getElementById("aiMode"),
@@ -57,6 +58,7 @@
     presetPass: document.getElementById("presetPass"),
     presetShowInGrid: document.getElementById("presetShowInGrid"),
     btnSavePreset: document.getElementById("btnSavePreset"),
+    btnTestPresetRtsp: document.getElementById("btnTestPresetRtsp"),
     btnCancelPreset: document.getElementById("btnCancelPreset"),
     presetFeedback: document.getElementById("presetFeedback"),
     passwordForm: document.getElementById("passwordForm"),
@@ -342,6 +344,46 @@
     } else {
       showFeedback(els.nvrFeedback, false, data.error || "Gagal menyimpan koneksi NVR.");
     }
+  });
+
+  async function runRtspTest(btnEl, feedbackEl, payload) {
+    btnEl.disabled = true;
+    try {
+      const resp = await apiFetch("/api/admin/nvr/test-rtsp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      showFeedback(feedbackEl, resp.ok && data.ok, data.detail || "Gagal menguji koneksi RTSP.");
+    } finally {
+      btnEl.disabled = false;
+    }
+  }
+
+  els.btnTestNvrRtsp.addEventListener("click", () => {
+    const payload = {
+      nvr_ip: els.nvrIp.value.trim(),
+      nvr_rtsp_port: Number(els.nvrPort.value),
+      nvr_channel: Number(els.nvrChannel.value),
+      nvr_subtype: Number(els.nvrSubtype.value),
+      nvr_user: els.nvrUser.value.trim(),
+    };
+    if (els.nvrPass.value !== "") payload.nvr_pass = els.nvrPass.value;
+    runRtspTest(els.btnTestNvrRtsp, els.nvrFeedback, payload);
+  });
+
+  els.btnTestPresetRtsp.addEventListener("click", () => {
+    const payload = {
+      nvr_ip: els.presetIp.value.trim(),
+      nvr_rtsp_port: Number(els.presetPort.value),
+      nvr_channel: Number(els.presetChannel.value),
+      nvr_subtype: Number(els.presetSubtype.value),
+      nvr_user: els.presetUser.value.trim(),
+    };
+    if (els.presetId.value) payload.camera_id = Number(els.presetId.value);
+    if (els.presetPass.value !== "") payload.nvr_pass = els.presetPass.value;
+    runRtspTest(els.btnTestPresetRtsp, els.presetFeedback, payload);
   });
 
   els.tgScheduleEnabled.addEventListener("change", () => {
