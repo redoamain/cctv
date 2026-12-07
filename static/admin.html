@@ -115,10 +115,61 @@
       </div>
     </section>
 
+    <!-- App Clock & CCTV Sync -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Jam Aplikasi &amp; Sinkronisasi CCTV</h2>
+        <span class="panel-sub mono" id="adminAppClockLabel">--:--:--</span>
+      </div>
+      <div class="panel-body">
+        <p class="field-hint" style="margin-top:0" id="clockServerCompare">
+          Memuat status jam server...
+        </p>
+        <form id="clockForm">
+          <div class="form-grid">
+            <div class="field">
+              <label for="appTimezone">Zona Waktu Aplikasi</label>
+              <select id="appTimezone" class="select">
+                <option value="Asia/Jakarta">Asia/Jakarta — WIB (UTC+7)</option>
+                <option value="Asia/Makassar">Asia/Makassar — WITA (UTC+8)</option>
+                <option value="Asia/Jayapura">Asia/Jayapura — WIT (UTC+9)</option>
+                <option value="UTC">UTC (UTC+0)</option>
+                <option value="local">Ikuti Waktu Server OS</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="clockOffsetSeconds">Selisih Jam Manual (detik)</label>
+              <input id="clockOffsetSeconds" class="input mono" type="number" min="-86400" max="86400" value="0" />
+              <span class="field-hint">Positif = lebih cepat dari zona waktu, negatif = lebih lambat.</span>
+            </div>
+            <div class="field">
+              <label for="cctvManualTime">Jam di Layar CCTV Saat Ini (Manual)</label>
+              <input id="cctvManualTime" class="input mono" type="datetime-local" step="1" />
+              <span class="field-hint">Isi sesuai jam OSD yang terlihat di video CCTV.</span>
+            </div>
+            <div class="field">
+              <label for="nvrHttpPort">Port HTTP NVR (untuk Baca Otomatis)</label>
+              <input id="nvrHttpPort" class="input mono" type="number" min="1" max="65535" value="80" />
+              <span class="field-hint">Default Dahua HTTP CGI adalah port 80.</span>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button class="btn btn-primary" type="submit">Simpan Zona &amp; Selisih</button>
+            <button id="btnSyncManualCctv" class="btn" type="button">Samakan ke Jam CCTV</button>
+            <button id="btnSyncNvrClock" class="btn" type="button">Baca Jam dari NVR</button>
+            <button id="btnSyncBrowserClock" class="btn btn-ghost" type="button">Samakan Browser/HP</button>
+            <button id="btnResetClockOffset" class="btn btn-ghost" type="button">Reset Selisih (0 dtk)</button>
+          </div>
+          <div id="clockFeedback" class="feedback hidden"></div>
+        </form>
+      </div>
+    </section>
+
     <!-- AI & Telegram Settings -->
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">Deteksi AI &amp; Notifikasi Telegram</h2>
+        <h2 class="panel-title">Deteksi AI, Jadwal &amp; Telegram</h2>
       </div>
       <div class="panel-body">
         <form id="notifyForm">
@@ -143,7 +194,11 @@
             <div class="field full">
               <label class="control-check">
                 <input type="checkbox" id="tgScheduleEnabled" checked />
-                <span>Jadwalkan Notifikasi Telegram (Jam Aktif)</span>
+                <span>Jadwalkan Notifikasi (Jam Aktif)</span>
+              </label>
+              <label class="control-check" style="margin-top:6px;padding-left:18px;">
+                <input type="checkbox" id="pwaScheduleEnabled" checked />
+                <span>Terapkan jadwal jam aktif ke Notifikasi PWA juga</span>
               </label>
               <span class="field-hint" id="tgScheduleHint">Default 16:05 – 06:00 (lintas tengah malam).</span>
             </div>
@@ -222,6 +277,12 @@
             <div class="field">
               <label for="presetPass">Password NVR</label>
               <input id="presetPass" class="input" type="password" placeholder="Password NVR" />
+            </div>
+            <div class="field full">
+              <label class="control-check">
+                <input type="checkbox" id="presetShowInGrid" checked />
+                <span>Tampilkan di layar multi-camera (Split Screen)</span>
+              </label>
             </div>
           </div>
 

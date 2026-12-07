@@ -21,9 +21,22 @@
     tgTokenHint: document.getElementById("tgTokenHint"),
     tgChatId: document.getElementById("tgChatId"),
     tgScheduleEnabled: document.getElementById("tgScheduleEnabled"),
+    pwaScheduleEnabled: document.getElementById("pwaScheduleEnabled"),
     tgStartTime: document.getElementById("tgStartTime"),
     tgEndTime: document.getElementById("tgEndTime"),
     tgScheduleHint: document.getElementById("tgScheduleHint"),
+    adminAppClockLabel: document.getElementById("adminAppClockLabel"),
+    clockServerCompare: document.getElementById("clockServerCompare"),
+    clockForm: document.getElementById("clockForm"),
+    appTimezone: document.getElementById("appTimezone"),
+    clockOffsetSeconds: document.getElementById("clockOffsetSeconds"),
+    cctvManualTime: document.getElementById("cctvManualTime"),
+    nvrHttpPort: document.getElementById("nvrHttpPort"),
+    btnSyncManualCctv: document.getElementById("btnSyncManualCctv"),
+    btnSyncNvrClock: document.getElementById("btnSyncNvrClock"),
+    btnSyncBrowserClock: document.getElementById("btnSyncBrowserClock"),
+    btnResetClockOffset: document.getElementById("btnResetClockOffset"),
+    clockFeedback: document.getElementById("clockFeedback"),
     btnTestTelegram: document.getElementById("btnTestTelegram"),
     notifyFeedback: document.getElementById("notifyFeedback"),
     pwaAdminStatusLabel: document.getElementById("pwaAdminStatusLabel"),
@@ -42,6 +55,7 @@
     presetSubtype: document.getElementById("presetSubtype"),
     presetUser: document.getElementById("presetUser"),
     presetPass: document.getElementById("presetPass"),
+    presetShowInGrid: document.getElementById("presetShowInGrid"),
     btnSavePreset: document.getElementById("btnSavePreset"),
     btnCancelPreset: document.getElementById("btnCancelPreset"),
     presetFeedback: document.getElementById("presetFeedback"),
@@ -53,6 +67,31 @@
   };
 
   let cachedCameras = [];
+  let adminClockDeltaMs = null;
+  let adminTzLabel = "";
+
+  function updateAdminClockTick() {
+    if (!els.adminAppClockLabel || adminClockDeltaMs === null) return;
+    const d = new Date(Date.now() + adminClockDeltaMs);
+    const yyyy = d.getUTCFullYear();
+    const mon = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(d.getUTCDate()).padStart(2, "0");
+    const hh = String(d.getUTCHours()).padStart(2, "0");
+    const mm = String(d.getUTCMinutes()).padStart(2, "0");
+    const ss = String(d.getUTCSeconds()).padStart(2, "0");
+    els.adminAppClockLabel.textContent = `${yyyy}-${mon}-${day} ${hh}:${mm}:${ss}${adminTzLabel ? " " + adminTzLabel : ""}`;
+  }
+
+  function ensureTimezoneOption(tzValue) {
+    if (!tzValue) return;
+    const exists = Array.from(els.appTimezone.options).some((opt) => opt.value === tzValue);
+    if (!exists) {
+      const opt = document.createElement("option");
+      opt.value = tzValue;
+      opt.textContent = tzValue;
+      els.appTimezone.appendChild(opt);
+    }
+  }
 
   async function apiFetch(url, options = {}) {
     const resp = await fetch(url, options);
@@ -88,16 +127,47 @@
       : "Token: belum diisi";
     els.tgChatId.value = s.telegram_chat_id || "";
     const schedOn = s.telegram_schedule_enabled !== false;
+    const pwaSchedOn = s.pwa_schedule_enabled !== false;
     els.tgScheduleEnabled.checked = schedOn;
+    els.pwaScheduleEnabled.checked = pwaSchedOn;
+    els.pwaScheduleEnabled.disabled = !schedOn;
     els.tgStartTime.value = s.telegram_start_time || "16:05";
     els.tgEndTime.value = s.telegram_end_time || "06:00";
     els.tgStartTime.disabled = !schedOn;
     els.tgEndTime.disabled = !schedOn;
     if (!schedOn) {
-      els.tgScheduleHint.textContent = "Jadwal nonaktif (notifikasi Telegram aktif 24 jam).";
+      els.tgScheduleHint.textContent = "Jadwal nonaktif (notifikasi Telegram & PWA aktif 24 jam).";
     } else {
       const stateText = s.telegram_in_schedule ? "Sedang dalam jam aktif" : "Saat ini di luar jam aktif";
-      els.tgScheduleHint.textContent = `Aktif ${els.tgStartTime.value} – ${els.tgEndTime.value} (${stateText}).`;
+      const clockRef = s.app_clock_hhmmss ? ` · Jam aplikasi ${s.app_clock_hhmmss} ${s.app_tz_label || ""}` : "";
+      const pwaNote = pwaSchedOn ? "Telegram + PWA" : "Telegram saja";
+      els.tgScheduleHint.textContent = `Aktif ${els.tgStartTime.value} – ${els.tgEndTime.value} (${pwaNote}, ${stateText}${clockRef}).`;
+    }
+
+    const tzVal = s.app_timezone || "Asia/Jakarta";
+    ensureTimezoneOption(tzVal);
+    els.appTimezone.value = tzVal;
+    const offsetSec = Number(s.clock_offset_seconds || 0);
+    els.clockOffsetSeconds.value = String(offsetSec);
+    if (typeof s.app_wall_epoch_ms === "number") {
+      adminClockDeltaMs = s.app_wall_epoch_ms - Date.now();
+      adminTzLabel = s.app_tz_label || "";
+      updateAdminClockTick();
+      if (document.activeElement !== els.cctvManualTime) {
+        const d = new Date(s.app_wall_epoch_ms);
+        const yyyy = d.getUTCFullYear();
+        const mon = String(d.getUTCMonth() + 1).padStart(2, "0");
+        const day = String(d.getUTCDate()).padStart(2, "0");
+        const hh = String(d.getUTCHours()).padStart(2, "0");
+        const mm = String(d.getUTCMinutes()).padStart(2, "0");
+        const ss = String(d.getUTCSeconds()).padStart(2, "0");
+        els.cctvManualTime.value = `${yyyy}-${mon}-${day}T${hh}:${mm}:${ss}`;
+      }
+    }
+    if (els.clockServerCompare) {
+      const signOffset = offsetSec >= 0 ? `+${offsetSec}` : `${offsetSec}`;
+      els.clockServerCompare.textContent =
+        `Jam Server OS: ${s.server_os_time_display || "-"} · Zona Aplikasi: ${tzVal} · Selisih: ${signOffset} detik.`;
     }
 
     els.activeRtspLabel.textContent = s.demo_mode
@@ -123,6 +193,7 @@
     els.presetSubtype.value = "1";
     els.presetUser.value = els.nvrUser.value || "admin";
     els.presetPass.value = "";
+    if (els.presetShowInGrid) els.presetShowInGrid.checked = true;
     els.btnSavePreset.textContent = "Tambah Preset";
     els.btnCancelPreset.classList.add("hidden");
   }
@@ -142,18 +213,41 @@
         ? '<span class="tag active">AKTIF</span>'
         : '<span class="tag">SIAP</span>';
 
+      const gridBtnLabel = cam.show_in_grid ? "Sembunyikan" : "Tampilkan";
+      const gridTag = cam.show_in_grid ? '<span class="tag active">LAYAR</span>' : '<span class="tag">SEMBUNYI</span>';
+
       tr.innerHTML = `
         <td><strong>${cam.name}</strong></td>
         <td class="mono">${cam.nvr_ip}:${cam.nvr_rtsp_port} / CH ${cam.nvr_channel}</td>
-        <td>${statusHtml}</td>
+        <td>${statusHtml} ${gridTag}</td>
         <td>
           <div class="row-actions">
+            <button class="btn btn-ghost btn-sm js-grid-toggle" type="button">${gridBtnLabel}</button>
             ${cam.is_active ? "" : '<button class="btn btn-primary btn-sm js-activate" type="button">Aktifkan</button>'}
             <button class="btn btn-ghost btn-sm js-edit" type="button">Edit</button>
             ${cam.is_active ? "" : '<button class="btn btn-danger btn-sm js-delete" type="button">Hapus</button>'}
           </div>
         </td>
       `;
+
+      tr.querySelector(".js-grid-toggle").addEventListener("click", async () => {
+        const resp = await apiFetch(`/api/cameras/${cam.id}/grid`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ show_in_grid: !cam.show_in_grid }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          await loadCameras();
+          showFeedback(
+            els.presetFeedback,
+            true,
+            `${cam.name} ${!cam.show_in_grid ? "ditampilkan di layar" : "disembunyikan dari layar"}.`
+          );
+        } else {
+          showFeedback(els.presetFeedback, false, data.error || "Gagal mengubah tampilan layar kamera.");
+        }
+      });
 
       const activateBtn = tr.querySelector(".js-activate");
       if (activateBtn) {
@@ -185,6 +279,7 @@
         els.presetSubtype.value = String(cam.nvr_subtype);
         els.presetUser.value = cam.nvr_user;
         els.presetPass.value = "";
+        if (els.presetShowInGrid) els.presetShowInGrid.checked = cam.show_in_grid !== false;
         els.btnSavePreset.textContent = "Simpan Perubahan";
         els.btnCancelPreset.classList.remove("hidden");
       });
@@ -251,8 +346,122 @@
 
   els.tgScheduleEnabled.addEventListener("change", () => {
     const on = els.tgScheduleEnabled.checked;
+    els.pwaScheduleEnabled.disabled = !on;
     els.tgStartTime.disabled = !on;
     els.tgEndTime.disabled = !on;
+  });
+
+  els.clockForm.addEventListener("submit", async (evt) => {
+    evt.preventDefault();
+    const resp = await apiFetch("/api/admin/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        app_timezone: els.appTimezone.value,
+        clock_offset_seconds: Number(els.clockOffsetSeconds.value || 0),
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data.settings) {
+      applySettingsToForm(data.settings);
+      showFeedback(
+        els.clockFeedback,
+        true,
+        `Jam aplikasi diperbarui (${data.settings.app_clock_display} ${data.settings.app_tz_label || ""}).`
+      );
+    } else {
+      showFeedback(els.clockFeedback, false, data.error || "Gagal menyimpan pengaturan jam.");
+    }
+  });
+
+  els.btnSyncManualCctv.addEventListener("click", async () => {
+    const raw = (els.cctvManualTime.value || "").trim();
+    if (!raw) {
+      showFeedback(els.clockFeedback, false, "Isi jam CCTV terlebih dahulu.");
+      return;
+    }
+    els.btnSyncManualCctv.disabled = true;
+    try {
+      const resp = await apiFetch("/api/admin/clock/sync-manual", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          cctv_time: raw,
+          app_timezone: els.appTimezone.value,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.settings) {
+        applySettingsToForm(data.settings);
+      }
+      showFeedback(els.clockFeedback, resp.ok && data.ok, data.detail || "Gagal menyamakan jam CCTV.");
+    } finally {
+      els.btnSyncManualCctv.disabled = false;
+    }
+  });
+
+  els.btnSyncNvrClock.addEventListener("click", async () => {
+    els.btnSyncNvrClock.disabled = true;
+    try {
+      const resp = await apiFetch("/api/admin/clock/sync-nvr", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          http_port: Number(els.nvrHttpPort.value || 80),
+          app_timezone: els.appTimezone.value,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.settings) {
+        applySettingsToForm(data.settings);
+      }
+      showFeedback(els.clockFeedback, resp.ok && data.ok, data.detail || "Gagal membaca jam dari NVR.");
+    } finally {
+      els.btnSyncNvrClock.disabled = false;
+    }
+  });
+
+  els.btnSyncBrowserClock.addEventListener("click", async () => {
+    els.btnSyncBrowserClock.disabled = true;
+    try {
+      let browserTz = "";
+      try {
+        browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+      } catch (_) {}
+      const resp = await apiFetch("/api/admin/clock/sync-browser", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          browser_epoch_ms: Date.now(),
+          browser_timezone: browserTz,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.settings) {
+        applySettingsToForm(data.settings);
+      }
+      showFeedback(els.clockFeedback, resp.ok && data.ok, data.detail || "Gagal menyamakan dengan browser.");
+    } finally {
+      els.btnSyncBrowserClock.disabled = false;
+    }
+  });
+
+  els.btnResetClockOffset.addEventListener("click", async () => {
+    const resp = await apiFetch("/api/admin/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        app_timezone: els.appTimezone.value,
+        clock_offset_seconds: 0,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data.settings) {
+      applySettingsToForm(data.settings);
+      showFeedback(els.clockFeedback, true, "Selisih jam direset ke 0 detik.");
+    } else {
+      showFeedback(els.clockFeedback, false, data.error || "Gagal mereset selisih jam.");
+    }
   });
 
   els.notifyForm.addEventListener("submit", async (evt) => {
@@ -261,6 +470,7 @@
       ai_mode: els.aiMode.value,
       telegram_chat_id: els.tgChatId.value.trim(),
       telegram_schedule_enabled: els.tgScheduleEnabled.checked,
+      pwa_schedule_enabled: els.pwaScheduleEnabled.checked,
       telegram_start_time: els.tgStartTime.value || "16:05",
       telegram_end_time: els.tgEndTime.value || "06:00",
     };
@@ -312,6 +522,7 @@
       nvr_rtsp_port: Number(els.presetPort.value),
       nvr_subtype: Number(els.presetSubtype.value),
       nvr_user: els.presetUser.value.trim(),
+      show_in_grid: els.presetShowInGrid ? els.presetShowInGrid.checked : true,
     };
     if (els.presetId.value) {
       body.id = Number(els.presetId.value);
@@ -437,6 +648,7 @@
     await loadCameras();
     await refreshPwaAdminStatus();
     resetPresetForm();
+    setInterval(updateAdminClockTick, 1000);
   }
 
   init().catch(() => {});

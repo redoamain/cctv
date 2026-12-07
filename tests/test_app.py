@@ -8,7 +8,7 @@ import ssl
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,11 +20,22 @@ from config import (
     DEFAULT_RUNTIME_CONFIG,
     RuntimeConfigStore,
     Settings,
+    clamp_clock_offset,
+    get_app_now,
+    get_wall_epoch_ms,
     is_within_time_window,
+    normalize_timezone,
+    parse_cctv_datetime,
 )
 from db import Database
 from event_store import EventStore
 from geometry import box_enters_zone, filter_intruding_boxes, point_in_polygon
+from nvr_clock import (
+    build_digest_header,
+    fetch_dahua_nvr_time,
+    parse_dahua_time_response,
+    parse_digest_challenge,
+)
 from push_notifier import (
     WEBPUSH_CRYPTO_AVAILABLE,
     encrypt_webpush_payload,
@@ -91,6 +102,26 @@ class TestConfigAndGeometry(unittest.TestCase):
         self.assertFalse(is_within_time_window("08:00", "17:00", datetime(2026, 12, 4, 7, 59)))
         self.assertTrue(is_within_time_window("08:00", "17:00", datetime(2026, 12, 4, 12, 0)))
         self.assertFalse(is_within_time_window("08:00", "17:00", datetime(2026, 12, 4, 17, 0)))
+
+    def test_app_timezone_and_clock_offset(self) -> None:
+        base_utc = datetime(2026, 12, 7, 1, 0, 0, tzinfo=timezone.utc)
+        wib = get_app_now({"app_timezone": "Asia/Jakarta", "clock_offset_seconds": 0}, base_utc=base_utc)
+        wita = get_app_now({"app_timezone": "Asia/Makassar", "clock_offset_seconds": 120}, base_utc=base_utc)
+        self.assertEqual((wib.hour, wib.minute), (8, 0))
+        self.assertEqual((wita.hour, wita.minute), (9, 2))
+
+        # Wall epoch ms preserves app wall clock fields regardless of OS timezone
+        wall_ms = get_wall_epoch_ms(wita)
+        wall_dt = datetime.fromtimestamp(wall_ms / 1000.0, tz=timezone.utc)
+        self.assertEqual((wall_dt.year, wall_dt.month, wall_dt.day, wall_dt.hour, wall_dt.minute), (2026, 12, 7, 9, 2))
+
+        self.assertEqual(normalize_timezone("Invalid/Zone"), "Asia/Jakarta")
+        self.assertEqual(normalize_timezone("local"), "local")
+        self.assertEqual(clamp_clock_offset(999999), 86400)
+        parsed = parse_cctv_datetime("2026-12-07 15:30:45", app_timezone="Asia/Jakarta")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual((parsed.hour, parsed.minute, parsed.second), (15, 30, 45))
 
     def test_sqlite_legacy_migration(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -467,6 +498,9 @@ class TestServerIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(test_resp.status, 200)
             mock_push.assert_called_once()
 
+        # Ensure schedule does not block basic PWA push delivery regardless of wall clock hour
+        await self.client.post("/api/config", json={"telegram_schedule_enabled": False})
+
         # Intrusion triggers PWA Web Push when pwa_enabled is True
         with patch(
             "server.send_webpush_to_all",
@@ -499,6 +533,200 @@ class TestServerIntegration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(unsub_resp.status, 200)
         self.assertEqual((await unsub_resp.json())["subscription_count"], 0)
+
+    async def test_pwa_schedule_gates_web_push_and_clock_sync(self) -> None:
+        await self._login()
+        await asyncio.sleep(0.25)
+
+        sub_payload = {
+            "endpoint": "https://fcm.googleapis.com/fcm/send/test-sched-1",
+            "keys": {"p256dh": "BTestKey123", "auth": "TestAuth123"},
+        }
+        await self.client.post("/api/push/subscribe", json=sub_payload)
+
+        # Configure schedule and PWA schedule gating
+        await self.client.post(
+            "/api/admin/settings",
+            json={
+                "telegram_schedule_enabled": True,
+                "pwa_schedule_enabled": True,
+                "telegram_start_time": "16:05",
+                "telegram_end_time": "06:00",
+                "app_timezone": "Asia/Jakarta",
+            },
+        )
+
+        # Outside schedule -> PWA push skipped and ws pwa_notify=False
+        ws = await self.client.ws_connect("/ws")
+        try:
+            with patch("server.is_within_time_window", return_value=False), patch(
+                "server.send_webpush_to_all", new_callable=AsyncMock
+            ) as mock_push:
+                ev_resp = await self.client.post(
+                    "/api/events",
+                    json={"boxes": [{"box": [0.42, 0.35, 0.58, 0.85], "score": 0.91}]},
+                )
+                self.assertTrue((await ev_resp.json())["recorded"])
+                await asyncio.sleep(0.05)
+                mock_push.assert_not_called()
+                ws_msg = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                self.assertEqual(ws_msg["type"], "intrusion")
+                self.assertFalse(ws_msg["pwa_notify"])
+        finally:
+            await ws.close()
+
+        # Disabling pwa_schedule_enabled allows PWA push even outside schedule
+        await self.client.post(
+            "/api/admin/settings",
+            json={"pwa_schedule_enabled": False},
+        )
+        await self.client.post("/api/config", json={"cooldown_seconds": 1})
+        await asyncio.sleep(1.05)
+        with patch("server.is_within_time_window", return_value=False), patch(
+            "server.send_webpush_to_all",
+            new_callable=AsyncMock,
+            return_value={"ok": True, "sent": 1, "failed": 0, "removed": 0, "detail": "OK"},
+        ) as mock_push:
+            ev_resp2 = await self.client.post(
+                "/api/events",
+                json={"boxes": [{"box": [0.42, 0.35, 0.58, 0.85], "score": 0.93}]},
+            )
+            self.assertTrue((await ev_resp2.json())["recorded"])
+            await asyncio.sleep(0.05)
+            mock_push.assert_called_once()
+
+    async def test_clock_sync_manual_browser_and_nvr_endpoints(self) -> None:
+        await self._login()
+        await asyncio.sleep(0.2)
+
+        # 1. Manual sync with explicit CCTV timestamp
+        manual_resp = await self.client.post(
+            "/api/admin/clock/sync-manual",
+            json={"cctv_time": "2026-12-07T09:15:00", "app_timezone": "Asia/Jakarta"},
+        )
+        self.assertEqual(manual_resp.status, 200)
+        manual_data = await manual_resp.json()
+        self.assertTrue(manual_data["ok"])
+        self.assertEqual(manual_data["settings"]["app_timezone"], "Asia/Jakarta")
+
+        # 2. Browser sync updates timezone & offset
+        now_ms = datetime.now().timestamp() * 1000.0 + 120_000.0
+        browser_resp = await self.client.post(
+            "/api/admin/clock/sync-browser",
+            json={"browser_epoch_ms": now_ms, "browser_timezone": "Asia/Makassar"},
+        )
+        self.assertEqual(browser_resp.status, 200)
+        browser_data = await browser_resp.json()
+        self.assertTrue(browser_data["ok"])
+        self.assertEqual(browser_data["settings"]["app_timezone"], "Asia/Makassar")
+        self.assertAlmostEqual(browser_data["settings"]["clock_offset_seconds"], 120, delta=3)
+
+        # 3. NVR sync fails cleanly in demo mode, succeeds when non-demo & NVR responds
+        demo_nvr = await self.client.post("/api/admin/clock/sync-nvr", json={"http_port": 80})
+        self.assertEqual(demo_nvr.status, 400)
+
+        await self.client.post("/api/admin/settings", json={"demo_mode": False})
+        with patch(
+            "server.fetch_dahua_nvr_time",
+            new_callable=AsyncMock,
+            return_value=(True, "2026-12-07 08:30:00", "Jam NVR terbaca: 2026-12-07 08:30:00"),
+        ):
+            nvr_resp = await self.client.post(
+                "/api/admin/clock/sync-nvr",
+                json={"http_port": 80, "app_timezone": "Asia/Jakarta"},
+            )
+        self.assertEqual(nvr_resp.status, 200)
+        nvr_data = await nvr_resp.json()
+        self.assertTrue(nvr_data["ok"])
+        self.assertEqual(nvr_data["nvr_time"], "2026-12-07 08:30:00")
+        self.assertEqual(nvr_data["settings"]["app_timezone"], "Asia/Jakarta")
+
+    async def test_multi_camera_grid_streams_per_camera_roi_and_cooldown(self) -> None:
+        await self._login()
+
+        # Add a second demo camera preset (shown in grid by default)
+        cam2_resp = await self.client.post(
+            "/api/admin/cameras",
+            json={
+                "name": "Pintu Samping",
+                "nvr_ip": "192.168.9.26",
+                "nvr_rtsp_port": 554,
+                "nvr_channel": 8,
+                "nvr_subtype": 1,
+                "nvr_user": "admin",
+                "nvr_pass": "secret",
+                "demo_mode": True,
+                "show_in_grid": True,
+            },
+        )
+        self.assertEqual(cam2_resp.status, 200)
+        cam2 = (await cam2_resp.json())["camera"]
+        cam2_id = cam2["id"]
+        self.assertTrue(cam2["show_in_grid"])
+
+        await asyncio.sleep(0.3)
+
+        # Status includes both cameras with live stream states & grid layout
+        st_resp = await self.client.get("/api/status")
+        self.assertEqual(st_resp.status, 200)
+        st = await st_resp.json()
+        self.assertEqual(st["grid_layout"], "auto")
+        self.assertEqual(len(st["cameras"]), 2)
+        cam1_id = st["cameras"][0]["id"]
+
+        # Both camera endpoints produce valid JPEG frames & MJPEG stream
+        f1 = await self.client.get(f"/api/cameras/{cam1_id}/frame.jpg")
+        f2 = await self.client.get(f"/api/cameras/{cam2_id}/frame.jpg")
+        self.assertEqual(f1.status, 200)
+        self.assertEqual(f2.status, 200)
+        self.assertTrue((await f1.read()).startswith(b"\xff\xd8"))
+        self.assertTrue((await f2.read()).startswith(b"\xff\xd8"))
+
+        # Configure distinct ROI zones per camera
+        await self.client.post(
+            "/api/config",
+            json={
+                "camera_id": cam1_id,
+                "zone_enabled": True,
+                "zone_polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.9], [0.1, 0.9]],
+                "cooldown_seconds": 30,
+                "grid_layout": "2x2",
+            },
+        )
+        await self.client.post(
+            "/api/config",
+            json={
+                "camera_id": cam2_id,
+                "zone_enabled": True,
+                "zone_polygon": [[0.6, 0.1], [0.9, 0.1], [0.9, 0.9], [0.6, 0.9]],
+            },
+        )
+
+        # Box at x~0.75 is outside cam1 ROI but inside cam2 ROI; box at x~0.25 is inside cam1 ROI
+        # Both cameras have independent cooldowns so both record immediately!
+        ev1 = await self.client.post(
+            "/api/events",
+            json={"camera_id": cam1_id, "boxes": [{"box": [0.2, 0.3, 0.3, 0.8], "score": 0.9}]},
+        )
+        ev2 = await self.client.post(
+            "/api/events",
+            json={"camera_id": cam2_id, "boxes": [{"box": [0.7, 0.3, 0.8, 0.8], "score": 0.92}]},
+        )
+        ev1_data = await ev1.json()
+        ev2_data = await ev2.json()
+        self.assertTrue(ev1_data["recorded"])
+        self.assertTrue(ev2_data["recorded"])
+        self.assertEqual(ev2_data["event"]["camera_id"], cam2_id)
+        self.assertEqual(ev2_data["event"]["camera_name"], "Pintu Samping")
+        self.assertEqual(ev2_data["event"]["channel"], 8)
+
+        # Grid visibility toggle hides cam2, and prevents hiding the last remaining camera
+        hide2 = await self.client.post(f"/api/cameras/{cam2_id}/grid", json={"show_in_grid": False})
+        self.assertEqual(hide2.status, 200)
+        self.assertFalse((await hide2.json())["camera"]["show_in_grid"])
+
+        hide1 = await self.client.post(f"/api/cameras/{cam1_id}/grid", json={"show_in_grid": False})
+        self.assertEqual(hide1.status, 400)
 
 
 class TestDemoRenderer(unittest.TestCase):
@@ -604,6 +832,61 @@ class TestPushNotifier(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["sent"], 1)
             self.assertEqual(res["removed"], 1)
             self.assertEqual(db.count_push_subscriptions(), 1)
+
+
+class TestNvrClock(unittest.IsolatedAsyncioTestCase):
+    def test_digest_challenge_and_time_parsing(self) -> None:
+        hdr = 'Digest realm="Login to NVR", nonce="abc123", qop="auth", algorithm=MD5'
+        parsed = parse_digest_challenge(hdr)
+        self.assertEqual(parsed["realm"], "Login to NVR")
+        self.assertEqual(parsed["nonce"], "abc123")
+        auth = build_digest_header(
+            "GET",
+            "/cgi-bin/global.cgi?action=getCurrentTime",
+            "admin",
+            "secret",
+            parsed,
+            cnonce="11223344",
+        )
+        self.assertTrue(auth.startswith("Digest "))
+        self.assertIn('username="admin"', auth)
+        self.assertIn('qop=auth', auth)
+        self.assertEqual(parse_dahua_time_response("result=2026-12-07 08:16:28\r\n"), "2026-12-07 08:16:28")
+        self.assertIsNone(parse_dahua_time_response("Error"))
+
+    async def test_fetch_dahua_nvr_time_digest_flow(self) -> None:
+        resp_401 = AsyncMock()
+        resp_401.status = 401
+        resp_401.headers = {
+            "WWW-Authenticate": 'Digest realm="NVR", nonce="nonce1", qop="auth", algorithm="MD5"'
+        }
+        resp_401.text = AsyncMock(return_value="Unauthorized")
+
+        resp_200 = AsyncMock()
+        resp_200.status = 200
+        resp_200.headers = {}
+        resp_200.text = AsyncMock(return_value="result=2026-12-07 08:45:12\r\n")
+
+        call_count = 0
+
+        def _fake_get(_url: str, **_kwargs):
+            nonlocal call_count
+            call_count += 1
+            ctx = AsyncMock()
+            ctx.__aenter__.return_value = resp_401 if call_count == 1 else resp_200
+            return ctx
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = _fake_get
+        mock_session_ctx = AsyncMock()
+        mock_session_ctx.__aenter__.return_value = mock_session
+
+        with patch("nvr_clock.aiohttp.ClientSession", return_value=mock_session_ctx):
+            ok, time_str, _detail = await fetch_dahua_nvr_time("192.168.9.26", "admin", "secret")
+
+        self.assertTrue(ok)
+        self.assertEqual(time_str, "2026-12-07 08:45:12")
+        self.assertEqual(call_count, 2)
 
 
 if __name__ == "__main__":

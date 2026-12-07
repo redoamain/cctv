@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,15 +20,25 @@ from config import (
     CONFIG_FILE,
     DB_FILE,
     DEFAULT_RUNTIME_CONFIG,
+    DEFAULT_TIMEZONE,
     EVENTS_FILE,
     RuntimeConfigStore,
     Settings,
+    clamp_clock_offset,
+    get_app_now,
+    get_app_tz_now,
+    get_camera_zone,
+    get_timezone_label,
+    get_wall_epoch_ms,
     is_within_time_window,
+    normalize_timezone,
+    parse_cctv_datetime,
 )
 from db import Database
 from detector import ServerPersonDetector
 from event_store import EventStore
 from geometry import filter_intruding_boxes
+from nvr_clock import fetch_dahua_nvr_time
 from push_notifier import WEBPUSH_CRYPTO_AVAILABLE, get_or_create_vapid_keys, send_webpush_to_all
 from stream_manager import StreamManager
 from telegram_notifier import send_telegram_alert, send_telegram_alert_detailed
@@ -60,10 +71,29 @@ KEY_STATE = web.AppKey("state", AppState)
 KEY_RUNTIME_CFG = web.AppKey("runtime_cfg", RuntimeConfigStore)
 KEY_EVENTS = web.AppKey("events", EventStore)
 KEY_STREAM = web.AppKey("stream", StreamManager)
+KEY_STREAMS = web.AppKey("streams", dict)
 KEY_DETECTOR = web.AppKey("detector", ServerPersonDetector)
 KEY_WS_CLIENTS = web.AppKey("ws_clients", set)
 KEY_AI_TASK = web.AppKey("ai_task", asyncio.Task)
 REQ_USER = web.RequestKey("user", dict)
+
+
+def _build_camera_rtsp(cam: dict[str, Any]) -> str:
+    """Build RTSP URL for a camera_presets record."""
+    return Settings(
+        nvr_ip=cam["nvr_ip"],
+        nvr_rtsp_port=cam["nvr_rtsp_port"],
+        nvr_channel=cam["nvr_channel"],
+        nvr_subtype=cam["nvr_subtype"],
+        nvr_user=cam["nvr_user"],
+        nvr_pass=cam.get("nvr_pass", ""),
+        demo_mode=bool(cam["demo_mode"]),
+    ).build_rtsp_url()
+
+
+def _get_active_camera_id(db: Database) -> int | None:
+    raw_id = db.load_settings_dict().get("active_camera_id", "")
+    return int(raw_id) if raw_id.isdigit() else None
 
 
 def _mask_token(token: str) -> str:
@@ -74,6 +104,40 @@ def _mask_token(token: str) -> str:
     return f"{token[:6]}...{token[-4:]}"
 
 
+def _build_clock_status(rc: dict[str, Any]) -> dict[str, Any]:
+    """Build synchronized app clock, timezone, and schedule evaluation fields."""
+    app_now = get_app_now(rc)
+    tz_name = normalize_timezone(rc.get("app_timezone", DEFAULT_TIMEZONE))
+    offset_sec = clamp_clock_offset(rc.get("clock_offset_seconds", 0))
+    schedule_enabled = bool(rc.get("telegram_schedule_enabled", True))
+    pwa_schedule_enabled = bool(rc.get("pwa_schedule_enabled", True))
+    start_time = str(rc.get("telegram_start_time", "16:05"))
+    end_time = str(rc.get("telegram_end_time", "06:00"))
+    in_window = (
+        is_within_time_window(start_time, end_time, now=app_now)
+        if schedule_enabled
+        else True
+    )
+    pwa_in_schedule = in_window if (schedule_enabled and pwa_schedule_enabled) else True
+    server_os_now = datetime.now().astimezone()
+    return {
+        "app_timezone": tz_name,
+        "app_tz_label": get_timezone_label(app_now, tz_name),
+        "clock_offset_seconds": offset_sec,
+        "app_time_iso": app_now.isoformat(timespec="seconds"),
+        "app_clock_display": app_now.strftime("%d %b %Y %H:%M:%S"),
+        "app_clock_hhmmss": app_now.strftime("%H:%M:%S"),
+        "app_wall_epoch_ms": get_wall_epoch_ms(app_now),
+        "server_os_time_display": server_os_now.strftime("%d %b %Y %H:%M:%S %Z"),
+        "telegram_schedule_enabled": schedule_enabled,
+        "telegram_start_time": start_time,
+        "telegram_end_time": end_time,
+        "telegram_in_schedule": in_window,
+        "pwa_schedule_enabled": pwa_schedule_enabled,
+        "pwa_in_schedule": pwa_in_schedule,
+    }
+
+
 def _serialize_admin_settings(
     cfg: Settings,
     db: Database,
@@ -82,9 +146,7 @@ def _serialize_admin_settings(
     raw_db = db.load_settings_dict()
     active_cam_id = raw_db.get("active_camera_id", "")
     rc = runtime_cfg.get() if runtime_cfg is not None else DEFAULT_RUNTIME_CONFIG
-    schedule_enabled = bool(rc.get("telegram_schedule_enabled", True))
-    start_time = str(rc.get("telegram_start_time", "16:05"))
-    end_time = str(rc.get("telegram_end_time", "06:00"))
+    clock_info = _build_clock_status(rc)
     return {
         "nvr_ip": cfg.nvr_ip,
         "nvr_rtsp_port": cfg.nvr_rtsp_port,
@@ -97,12 +159,7 @@ def _serialize_admin_settings(
         "telegram_chat_id": cfg.telegram_chat_id,
         "has_telegram_token": bool(cfg.telegram_bot_token),
         "telegram_token_masked": _mask_token(cfg.telegram_bot_token),
-        "telegram_schedule_enabled": schedule_enabled,
-        "telegram_start_time": start_time,
-        "telegram_end_time": end_time,
-        "telegram_in_schedule": (
-            is_within_time_window(start_time, end_time) if schedule_enabled else True
-        ),
+        **clock_info,
         "rtsp_masked": cfg.masked_rtsp_url(),
         "active_camera_id": int(active_cam_id) if active_cam_id.isdigit() else None,
         "db_path": str(db.db_path),
@@ -154,7 +211,28 @@ def create_app(
 
     runtime_cfg = config_store or RuntimeConfigStore(db=database)
     events = event_store or EventStore(db=database)
-    stream = StreamManager(rtsp_url=cfg.build_rtsp_url(), demo_mode=cfg.demo_mode)
+    streams: dict[int, StreamManager] = {}
+    active_stream: StreamManager | None = None
+    now_fn = lambda: get_app_now(runtime_cfg.get())
+
+    for cam in database.list_cameras(include_secret=True):
+        if cam["show_in_grid"] or cam["is_active"]:
+            mgr = StreamManager(
+                rtsp_url=_build_camera_rtsp(cam),
+                demo_mode=bool(cam["demo_mode"]),
+                now_fn=now_fn,
+            )
+            streams[cam["id"]] = mgr
+            if cam["is_active"] or active_stream is None:
+                active_stream = mgr
+
+    if active_stream is None:
+        active_stream = StreamManager(
+            rtsp_url=cfg.build_rtsp_url(),
+            demo_mode=cfg.demo_mode,
+            now_fn=now_fn,
+        )
+
     detector = ServerPersonDetector()
 
     if cfg.ai_mode == "server":
@@ -165,7 +243,8 @@ def create_app(
     app[KEY_STATE] = AppState(settings=cfg)
     app[KEY_RUNTIME_CFG] = runtime_cfg
     app[KEY_EVENTS] = events
-    app[KEY_STREAM] = stream
+    app[KEY_STREAM] = active_stream
+    app[KEY_STREAMS] = streams
     app[KEY_DETECTOR] = detector
     app[KEY_WS_CLIENTS] = set()
 
@@ -187,6 +266,9 @@ def create_app(
     app.router.add_post("/api/config", handle_post_config)
     app.router.add_get("/api/stream", handle_mjpeg_stream)
     app.router.add_get("/api/frame.jpg", handle_latest_frame)
+    app.router.add_get("/api/cameras/{camera_id}/stream", handle_camera_mjpeg_stream)
+    app.router.add_get("/api/cameras/{camera_id}/frame.jpg", handle_camera_latest_frame)
+    app.router.add_post("/api/cameras/{camera_id}/grid", handle_camera_toggle_grid)
     app.router.add_get("/api/events", handle_get_events)
     app.router.add_post("/api/events", handle_post_event)
     app.router.add_delete("/api/events", handle_delete_events)
@@ -203,6 +285,9 @@ def create_app(
     app.router.add_post("/api/admin/cameras/{camera_id}/activate", handle_admin_activate_camera)
     app.router.add_delete("/api/admin/cameras/{camera_id}", handle_admin_delete_camera)
     app.router.add_post("/api/admin/telegram/test", handle_admin_test_telegram)
+    app.router.add_post("/api/admin/clock/sync-manual", handle_admin_clock_sync_manual)
+    app.router.add_post("/api/admin/clock/sync-browser", handle_admin_clock_sync_browser)
+    app.router.add_post("/api/admin/clock/sync-nvr", handle_admin_clock_sync_nvr)
     app.router.add_post("/api/admin/password", handle_admin_change_password)
 
     app.router.add_static("/static", STATIC_DIR, show_index=False)
@@ -213,8 +298,12 @@ def create_app(
 
 
 async def _on_startup(app: web.Application) -> None:
-    stream = app[KEY_STREAM]
-    stream.start()
+    started: set[int] = set()
+    for mgr in app[KEY_STREAMS].values():
+        mgr.start()
+        started.add(id(mgr))
+    if id(app[KEY_STREAM]) not in started:
+        app[KEY_STREAM].start()
     cfg = app[KEY_STATE].settings
     detector = app[KEY_DETECTOR]
     if cfg.ai_mode == "server" and detector.available:
@@ -231,10 +320,48 @@ async def _on_shutdown(app: web.Application) -> None:
         except asyncio.CancelledError:
             pass
 
-    await app[KEY_STREAM].stop()
+    stopped: set[int] = set()
+    for mgr in list(app[KEY_STREAMS].values()):
+        stopped.add(id(mgr))
+        await mgr.stop()
+    if id(app[KEY_STREAM]) not in stopped:
+        await app[KEY_STREAM].stop()
 
     for ws in list(app[KEY_WS_CLIENTS]):
         await ws.close()
+
+
+async def _sync_camera_streams(app: web.Application) -> None:
+    """Ensure StreamManager instances match cameras enabled for grid or active display."""
+    db = app[KEY_DB]
+    streams: dict[int, StreamManager] = app[KEY_STREAMS]
+    runtime_cfg = app[KEY_RUNTIME_CFG]
+    now_fn = lambda: get_app_now(runtime_cfg.get())
+
+    cams = db.list_cameras(include_secret=True)
+    desired = {c["id"]: c for c in cams if c["show_in_grid"] or c["is_active"]}
+
+    for cam_id in list(streams.keys()):
+        if cam_id not in desired:
+            await streams.pop(cam_id).stop()
+
+    active_mgr: StreamManager | None = None
+    for cam_id, cam in desired.items():
+        rtsp_url = _build_camera_rtsp(cam)
+        demo_mode = bool(cam["demo_mode"])
+        mgr = streams.get(cam_id)
+        if mgr is None:
+            mgr = StreamManager(rtsp_url=rtsp_url, demo_mode=demo_mode, now_fn=now_fn)
+            streams[cam_id] = mgr
+            mgr.start()
+        elif mgr.rtsp_url != rtsp_url or mgr.demo_mode != demo_mode:
+            await mgr.reconfigure(rtsp_url, demo_mode)
+
+        if cam["is_active"] or active_mgr is None:
+            active_mgr = mgr
+
+    if active_mgr is not None:
+        app[KEY_STREAM] = active_mgr
 
 
 async def _broadcast_ws(app: web.Application, payload: dict[str, Any]) -> None:
@@ -257,10 +384,14 @@ async def _apply_new_settings(
     updates = new_cfg.to_db_dict()
     if active_camera_id is not None:
         updates["active_camera_id"] = str(active_camera_id)
+    else:
+        db.update_active_camera_connection(new_cfg)
     db.save_settings_dict(updates)
     app[KEY_STATE].settings = new_cfg
 
-    await app[KEY_STREAM].reconfigure(new_cfg.build_rtsp_url(), new_cfg.demo_mode)
+    await _sync_camera_streams(app)
+    if not app[KEY_STREAMS]:
+        await app[KEY_STREAM].reconfigure(new_cfg.build_rtsp_url(), new_cfg.demo_mode)
 
     detector = app[KEY_DETECTOR]
     ai_task = app.get(KEY_AI_TASK)
@@ -295,16 +426,25 @@ async def _trigger_intrusion(
     frame_jpeg: bytes,
     boxes: list[dict[str, Any]],
     source: str,
+    camera_id: int | None = None,
 ) -> dict[str, Any] | None:
     cfg = app[KEY_STATE].settings
+    db = app[KEY_DB]
     runtime_cfg = app[KEY_RUNTIME_CFG]
     events = app[KEY_EVENTS]
 
+    target_cam_id = camera_id if camera_id is not None else _get_active_camera_id(db)
+    cam = db.get_camera(target_cam_id) if target_cam_id is not None else None
+    channel = cam["nvr_channel"] if cam is not None else cfg.nvr_channel
+    camera_name = cam["name"] if cam is not None else ""
+
     current = runtime_cfg.get()
+    app_now = get_app_now(current)
+    zone_enabled, zone_polygon = get_camera_zone(current, target_cam_id)
     intruding = filter_intruding_boxes(
         boxes,
-        current["zone_polygon"],
-        current["zone_enabled"],
+        zone_polygon,
+        zone_enabled,
     )
     if not intruding:
         return None
@@ -312,50 +452,77 @@ async def _trigger_intrusion(
     event, snapshot_path = events.record_intrusion(
         frame_jpeg=frame_jpeg,
         intruding_boxes=intruding,
-        channel=cfg.nvr_channel,
-        polygon=current["zone_polygon"],
-        zone_enabled=current["zone_enabled"],
+        channel=channel,
+        polygon=zone_polygon,
+        zone_enabled=zone_enabled,
         cooldown_seconds=current["cooldown_seconds"],
         source=source,
+        event_time=app_now,
+        camera_id=target_cam_id,
+        camera_name=camera_name,
     )
     if event is None:
         return None
 
-    await _broadcast_ws(app, {"type": "intrusion", "event": event, "boxes": intruding})
+    schedule_on = bool(current.get("telegram_schedule_enabled", True))
+    start_hhmm = str(current.get("telegram_start_time", "16:05"))
+    end_hhmm = str(current.get("telegram_end_time", "06:00"))
+    in_window = is_within_time_window(start_hhmm, end_hhmm, now=app_now) if schedule_on else True
 
-    db = app[KEY_DB]
-    zone_note = "di dalam zona pantau" if current["zone_enabled"] else "di area kamera"
+    pwa_schedule_on = bool(current.get("pwa_schedule_enabled", True))
+    pwa_allowed_by_schedule = in_window if (schedule_on and pwa_schedule_on) else True
+    should_pwa_notify = bool(current.get("pwa_enabled", True)) and pwa_allowed_by_schedule
 
-    if current.get("pwa_enabled", True) and db.count_push_subscriptions() > 0:
-        push_payload = {
-            "title": f"PERINGATAN CCTV (Channel {cfg.nvr_channel})",
-            "body": (
-                f"Terdeteksi {event['person_count']} manusia {zone_note} · "
-                f"{event['display_time']} ({int(event['max_confidence'] * 100)}%)"
-            ),
-            "tag": f"cctv-intrusion-{event['id']}",
-            "icon": "/static/icons/icon-192.png",
-            "badge": "/static/icons/icon-192.png",
-            "image": event.get("snapshot_url", ""),
-            "url": "/",
-            "snapshot_url": event.get("snapshot_url", ""),
-            "requireInteraction": True,
-        }
-        asyncio.create_task(send_webpush_to_all(db, push_payload))
+    await _broadcast_ws(
+        app,
+        {
+            "type": "intrusion",
+            "event": event,
+            "camera_id": target_cam_id,
+            "boxes": intruding,
+            "pwa_notify": should_pwa_notify,
+        },
+    )
 
-    if current.get("telegram_enabled") and cfg.telegram_bot_token and cfg.telegram_chat_id:
-        schedule_on = bool(current.get("telegram_schedule_enabled", True))
-        start_hhmm = str(current.get("telegram_start_time", "16:05"))
-        end_hhmm = str(current.get("telegram_end_time", "06:00"))
-        if schedule_on and not is_within_time_window(start_hhmm, end_hhmm):
+    zone_note = "di dalam zona pantau" if zone_enabled else "di area kamera"
+    cam_label = f"{camera_name} (CH {channel})" if camera_name else f"Channel {channel}"
+
+    if current.get("pwa_enabled", True):
+        if not pwa_allowed_by_schedule:
             logger.info(
-                "Deteksi di luar jadwal Telegram (%s-%s); notifikasi Telegram dilewati.",
+                "Deteksi di luar jadwal notifikasi PWA (%s-%s, jam aplikasi %s); Web Push PWA dilewati.",
                 start_hhmm,
                 end_hhmm,
+                app_now.strftime("%H:%M:%S"),
+            )
+        elif db.count_push_subscriptions() > 0:
+            push_payload = {
+                "title": f"PERINGATAN CCTV · {cam_label}",
+                "body": (
+                    f"Terdeteksi {event['person_count']} manusia {zone_note} · "
+                    f"{event['display_time']} ({int(event['max_confidence'] * 100)}%)"
+                ),
+                "tag": f"cctv-intrusion-{event['id']}",
+                "icon": "/static/icons/icon-192.png",
+                "badge": "/static/icons/icon-192.png",
+                "image": event.get("snapshot_url", ""),
+                "url": "/",
+                "snapshot_url": event.get("snapshot_url", ""),
+                "requireInteraction": True,
+            }
+            asyncio.create_task(send_webpush_to_all(db, push_payload))
+
+    if current.get("telegram_enabled") and cfg.telegram_bot_token and cfg.telegram_chat_id:
+        if schedule_on and not in_window:
+            logger.info(
+                "Deteksi di luar jadwal Telegram (%s-%s, jam aplikasi %s); notifikasi Telegram dilewati.",
+                start_hhmm,
+                end_hhmm,
+                app_now.strftime("%H:%M:%S"),
             )
         else:
             caption = (
-                f"PERINGATAN CCTV (Channel {cfg.nvr_channel})\n"
+                f"PERINGATAN CCTV · {cam_label}\n"
                 f"Terdeteksi {event['person_count']} manusia {zone_note}.\n"
                 f"Waktu: {event['display_time']}\n"
                 f"Akurasi: {int(event['max_confidence'] * 100)}%"
@@ -373,28 +540,37 @@ async def _trigger_intrusion(
 
 
 async def _server_ai_loop(app: web.Application) -> None:
-    """Continuously run server-side person detection when AI_MODE=server."""
-    stream = app[KEY_STREAM]
+    """Continuously run server-side person detection across all active/grid cameras."""
     detector = app[KEY_DETECTOR]
     runtime_cfg = app[KEY_RUNTIME_CFG]
-    last_seq = -1
-    had_boxes = False
+    last_seq_by_cam: dict[int, int] = {}
+    had_boxes_by_cam: dict[int, bool] = {}
 
     while True:
-        await asyncio.sleep(0.25)
-        frame = stream.latest_frame
-        if frame is None or stream.frame_seq == last_seq:
+        await asyncio.sleep(0.15)
+        streams = list(app[KEY_STREAMS].items())
+        if not streams:
             continue
-        last_seq = stream.frame_seq
         conf = runtime_cfg.get()["confidence_threshold"]
-        boxes = await asyncio.to_thread(detector.detect, frame, conf)
-        if boxes:
-            had_boxes = True
-            await _broadcast_ws(app, {"type": "detections", "boxes": boxes})
-            await _trigger_intrusion(app, frame, boxes, source="server")
-        elif had_boxes:
-            had_boxes = False
-            await _broadcast_ws(app, {"type": "detections", "boxes": []})
+        for cam_id, stream in streams:
+            frame = stream.latest_frame
+            if frame is None or stream.frame_seq == last_seq_by_cam.get(cam_id, -1):
+                continue
+            last_seq_by_cam[cam_id] = stream.frame_seq
+            boxes = await asyncio.to_thread(detector.detect, frame, conf)
+            if boxes:
+                had_boxes_by_cam[cam_id] = True
+                await _broadcast_ws(
+                    app,
+                    {"type": "detections", "camera_id": cam_id, "boxes": boxes},
+                )
+                await _trigger_intrusion(app, frame, boxes, source="server", camera_id=cam_id)
+            elif had_boxes_by_cam.get(cam_id):
+                had_boxes_by_cam[cam_id] = False
+                await _broadcast_ws(
+                    app,
+                    {"type": "detections", "camera_id": cam_id, "boxes": []},
+                )
 
 
 # ----------------------------------------------------------------------
@@ -491,24 +667,32 @@ async def handle_status(request: web.Request) -> web.Response:
     raw_db = db.load_settings_dict()
     active_cam_id = raw_db.get("active_camera_id", "")
 
-    cameras = [
-        {
-            "id": c["id"],
-            "name": c["name"],
-            "nvr_ip": c["nvr_ip"],
-            "nvr_channel": c["nvr_channel"],
-            "nvr_subtype": c["nvr_subtype"],
-            "demo_mode": c["demo_mode"],
-            "is_active": c["is_active"],
-        }
-        for c in db.list_cameras()
-    ]
-
     rc = request.app[KEY_RUNTIME_CFG].get()
-    schedule_enabled = bool(rc.get("telegram_schedule_enabled", True))
-    start_time = str(rc.get("telegram_start_time", "16:05"))
-    end_time = str(rc.get("telegram_end_time", "06:00"))
-    in_schedule = is_within_time_window(start_time, end_time) if schedule_enabled else True
+    clock_info = _build_clock_status(rc)
+    streams = request.app[KEY_STREAMS]
+
+    cameras = []
+    for c in db.list_cameras():
+        mgr = streams.get(c["id"])
+        z_enabled, z_poly = get_camera_zone(rc, c["id"])
+        cameras.append(
+            {
+                "id": c["id"],
+                "name": c["name"],
+                "nvr_ip": c["nvr_ip"],
+                "nvr_channel": c["nvr_channel"],
+                "nvr_subtype": c["nvr_subtype"],
+                "demo_mode": c["demo_mode"],
+                "is_active": c["is_active"],
+                "show_in_grid": c["show_in_grid"],
+                "stream_state": mgr.status.state if mgr else "stopped",
+                "fps": mgr.status.fps if mgr else 0.0,
+                "frames_received": mgr.status.frames_received if mgr else 0,
+                "last_error": mgr.status.last_error if mgr else "",
+                "zone_enabled": z_enabled,
+                "zone_polygon": z_poly,
+            }
+        )
 
     effective_ai = "server" if (cfg.ai_mode == "server" and detector.available) else "browser"
     return web.json_response(
@@ -528,10 +712,8 @@ async def handle_status(request: web.Request) -> web.Response:
             "server_ai_available": detector.available,
             "server_ai_status": detector.status_message,
             "telegram_configured": bool(cfg.telegram_bot_token and cfg.telegram_chat_id),
-            "telegram_schedule_enabled": schedule_enabled,
-            "telegram_start_time": start_time,
-            "telegram_end_time": end_time,
-            "telegram_in_schedule": in_schedule,
+            **clock_info,
+            "grid_layout": rc.get("grid_layout", "auto"),
             "pwa_enabled": bool(rc.get("pwa_enabled", True)),
             "pwa_push_available": WEBPUSH_CRYPTO_AVAILABLE,
             "pwa_subscription_count": db.count_push_subscriptions(),
@@ -549,6 +731,7 @@ async def handle_get_config(request: web.Request) -> web.Response:
 
 async def handle_post_config(request: web.Request) -> web.Response:
     runtime_cfg = request.app[KEY_RUNTIME_CFG]
+    db = request.app[KEY_DB]
     try:
         patch = await request.json()
     except Exception:
@@ -556,24 +739,52 @@ async def handle_post_config(request: web.Request) -> web.Response:
     if not isinstance(patch, dict):
         return web.json_response({"error": "JSON object expected"}, status=400)
 
-    updated = runtime_cfg.update(patch)
+    normalized_patch = dict(patch)
+    active_cam_id = _get_active_camera_id(db)
+    raw_cam_id = normalized_patch.pop("camera_id", None)
+
+    if raw_cam_id is not None and ("zone_enabled" in normalized_patch or "zone_polygon" in normalized_patch):
+        zone_upd: dict[str, Any] = {"camera_id": raw_cam_id}
+        if "zone_enabled" in normalized_patch:
+            zone_upd["zone_enabled"] = normalized_patch["zone_enabled"]
+            if active_cam_id is None or int(raw_cam_id) != active_cam_id:
+                normalized_patch.pop("zone_enabled", None)
+        if "zone_polygon" in normalized_patch:
+            zone_upd["zone_polygon"] = normalized_patch["zone_polygon"]
+            if active_cam_id is None or int(raw_cam_id) != active_cam_id:
+                normalized_patch.pop("zone_polygon", None)
+        normalized_patch["camera_zone_update"] = zone_upd
+    elif active_cam_id is not None and (
+        "zone_enabled" in normalized_patch or "zone_polygon" in normalized_patch
+    ):
+        zone_upd = {"camera_id": active_cam_id}
+        if "zone_enabled" in normalized_patch:
+            zone_upd["zone_enabled"] = normalized_patch["zone_enabled"]
+        if "zone_polygon" in normalized_patch:
+            zone_upd["zone_polygon"] = normalized_patch["zone_polygon"]
+        normalized_patch["camera_zone_update"] = zone_upd
+
+    updated = runtime_cfg.update(normalized_patch)
     await _broadcast_ws(request.app, {"type": "config", "config": updated})
     return web.json_response(updated)
 
 
-async def handle_latest_frame(request: web.Request) -> web.Response:
-    frame = request.app[KEY_STREAM].latest_frame
-    if frame is None:
+def _latest_frame_response(stream: StreamManager | None) -> web.Response:
+    if stream is None or stream.latest_frame is None:
         return web.Response(status=503, text="Stream frame not ready yet")
     return web.Response(
-        body=frame,
+        body=stream.latest_frame,
         content_type="image/jpeg",
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
 
 
-async def handle_mjpeg_stream(request: web.Request) -> web.StreamResponse:
-    stream = request.app[KEY_STREAM]
+async def _mjpeg_stream_response(
+    request: web.Request,
+    stream: StreamManager | None,
+) -> web.StreamResponse:
+    if stream is None:
+        return web.Response(status=404, text="Camera stream not found")
     response = web.StreamResponse(
         status=200,
         headers={
@@ -598,6 +809,62 @@ async def handle_mjpeg_stream(request: web.Request) -> web.StreamResponse:
     return response
 
 
+async def handle_latest_frame(request: web.Request) -> web.Response:
+    return _latest_frame_response(request.app[KEY_STREAM])
+
+
+async def handle_mjpeg_stream(request: web.Request) -> web.StreamResponse:
+    return await _mjpeg_stream_response(request, request.app[KEY_STREAM])
+
+
+async def handle_camera_latest_frame(request: web.Request) -> web.Response:
+    try:
+        camera_id = int(request.match_info["camera_id"])
+    except ValueError:
+        return web.Response(status=400, text="Invalid camera ID")
+    return _latest_frame_response(request.app[KEY_STREAMS].get(camera_id))
+
+
+async def handle_camera_mjpeg_stream(request: web.Request) -> web.StreamResponse:
+    try:
+        camera_id = int(request.match_info["camera_id"])
+    except ValueError:
+        return web.Response(status=400, text="Invalid camera ID")
+    return await _mjpeg_stream_response(request, request.app[KEY_STREAMS].get(camera_id))
+
+
+async def handle_camera_toggle_grid(request: web.Request) -> web.Response:
+    try:
+        camera_id = int(request.match_info["camera_id"])
+    except ValueError:
+        return web.json_response({"error": "ID kamera tidak valid"}, status=400)
+
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    db = request.app[KEY_DB]
+    cameras = db.list_cameras()
+    target = next((c for c in cameras if c["id"] == camera_id), None)
+    if target is None:
+        return web.json_response({"error": "Kamera tidak ditemukan"}, status=404)
+
+    next_show = bool(payload.get("show_in_grid", not target["show_in_grid"]))
+    if not next_show:
+        remaining = [c for c in cameras if c["id"] != camera_id and c["show_in_grid"]]
+        if not remaining:
+            return web.json_response(
+                {"error": "Minimal 1 kamera harus ditampilkan di layar."},
+                status=400,
+            )
+
+    updated = db.set_camera_grid_visibility(camera_id, next_show)
+    await _sync_camera_streams(request.app)
+    await _broadcast_ws(request.app, {"type": "cameras_updated"})
+    return web.json_response({"ok": True, "camera": updated})
+
+
 async def handle_get_events(request: web.Request) -> web.Response:
     return web.json_response({"events": request.app[KEY_EVENTS].list_events(limit=50)})
 
@@ -609,11 +876,24 @@ async def handle_delete_events(request: web.Request) -> web.Response:
 
 
 async def handle_post_event(request: web.Request) -> web.Response:
-    stream = request.app[KEY_STREAM]
     try:
         payload = await request.json()
     except Exception:
         return web.json_response({"error": "Invalid JSON"}, status=400)
+
+    raw_cam_id = payload.get("camera_id")
+    camera_id: int | None = None
+    if raw_cam_id is not None:
+        try:
+            camera_id = int(raw_cam_id)
+        except (TypeError, ValueError):
+            camera_id = None
+
+    stream = (
+        request.app[KEY_STREAMS].get(camera_id)
+        if camera_id is not None
+        else request.app[KEY_STREAM]
+    ) or request.app[KEY_STREAM]
 
     raw_boxes = payload.get("boxes", [])
     if not isinstance(raw_boxes, list) or not raw_boxes:
@@ -651,7 +931,13 @@ async def handle_post_event(request: web.Request) -> web.Response:
     if frame_jpeg is None:
         return web.json_response({"error": "No video frame available"}, status=503)
 
-    event = await _trigger_intrusion(request.app, frame_jpeg, boxes, source="browser")
+    event = await _trigger_intrusion(
+        request.app,
+        frame_jpeg,
+        boxes,
+        source="browser",
+        camera_id=camera_id,
+    )
     return web.json_response({"recorded": event is not None, "event": event})
 
 
@@ -746,7 +1032,14 @@ async def handle_admin_post_settings(request: web.Request) -> web.Response:
 
     rc_patch = {
         key: payload[key]
-        for key in ("telegram_schedule_enabled", "telegram_start_time", "telegram_end_time")
+        for key in (
+            "telegram_schedule_enabled",
+            "telegram_start_time",
+            "telegram_end_time",
+            "pwa_schedule_enabled",
+            "app_timezone",
+            "clock_offset_seconds",
+        )
         if key in payload
     }
     if rc_patch:
@@ -803,7 +1096,10 @@ async def handle_admin_save_camera(request: web.Request) -> web.Response:
             )
             await _apply_new_settings(request.app, new_cfg, active_camera_id=activated["id"])
             saved["is_active"] = True
+    else:
+        await _sync_camera_streams(request.app)
 
+    await _broadcast_ws(request.app, {"type": "cameras_updated"})
     return web.json_response({"ok": True, "camera": saved})
 
 
@@ -854,6 +1150,8 @@ async def handle_admin_delete_camera(request: web.Request) -> web.Response:
         return web.json_response(
             {"error": "Kamera aktif tidak dapat dihapus atau tidak ditemukan"}, status=400
         )
+    await _sync_camera_streams(request.app)
+    await _broadcast_ws(request.app, {"type": "cameras_updated"})
     return web.json_response({"ok": True})
 
 
@@ -873,6 +1171,153 @@ async def handle_admin_test_telegram(request: web.Request) -> web.Response:
     ok, detail = await send_telegram_alert_detailed(token, chat_id, caption)
     status_code = 200 if ok else 400
     return web.json_response({"ok": ok, "detail": detail}, status=status_code)
+
+
+async def _apply_clock_sync(
+    request: web.Request,
+    tz_name: str,
+    offset_seconds: int,
+    detail: str,
+    extra: dict[str, Any] | None = None,
+) -> web.Response:
+    """Persist clock sync settings, broadcast updated config, and return serialized settings."""
+    updated_rc = request.app[KEY_RUNTIME_CFG].update(
+        {
+            "app_timezone": tz_name,
+            "clock_offset_seconds": offset_seconds,
+        }
+    )
+    await _broadcast_ws(request.app, {"type": "config", "config": updated_rc})
+    body: dict[str, Any] = {
+        "ok": True,
+        "detail": detail,
+        "settings": _serialize_admin_settings(
+            request.app[KEY_STATE].settings,
+            request.app[KEY_DB],
+            request.app[KEY_RUNTIME_CFG],
+        ),
+    }
+    if extra:
+        body.update(extra)
+    return web.json_response(body)
+
+
+async def handle_admin_clock_sync_manual(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "detail": "Body JSON tidak valid."}, status=400)
+
+    rc = request.app[KEY_RUNTIME_CFG].get()
+    tz_name = normalize_timezone(
+        payload.get("app_timezone", rc.get("app_timezone", DEFAULT_TIMEZONE)),
+        DEFAULT_TIMEZONE,
+    )
+    cctv_raw = str(payload.get("cctv_time", "")).strip()
+    tz_now = get_app_tz_now(tz_name)
+    cctv_dt = parse_cctv_datetime(cctv_raw, app_timezone=tz_name, reference_now=tz_now)
+    if cctv_dt is None:
+        return web.json_response(
+            {
+                "ok": False,
+                "detail": "Format jam CCTV tidak valid. Gunakan format tanggal/jam atau HH:MM:SS.",
+            },
+            status=400,
+        )
+
+    offset_sec = clamp_clock_offset((cctv_dt - tz_now).total_seconds())
+    return await _apply_clock_sync(
+        request,
+        tz_name=tz_name,
+        offset_seconds=offset_sec,
+        detail=(
+            f"Jam aplikasi disinkronkan ke CCTV ({cctv_dt.strftime('%d %b %Y %H:%M:%S')}, "
+            f"selisih {offset_sec:+d} detik)."
+        ),
+    )
+
+
+async def handle_admin_clock_sync_browser(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "detail": "Body JSON tidak valid."}, status=400)
+
+    rc = request.app[KEY_RUNTIME_CFG].get()
+    raw_tz = payload.get("browser_timezone") or payload.get("app_timezone") or rc.get(
+        "app_timezone", DEFAULT_TIMEZONE
+    )
+    tz_name = normalize_timezone(raw_tz, rc.get("app_timezone", DEFAULT_TIMEZONE))
+
+    try:
+        browser_epoch_ms = float(payload["browser_epoch_ms"])
+    except (KeyError, TypeError, ValueError):
+        return web.json_response(
+            {"ok": False, "detail": "Timestamp browser tidak valid."}, status=400
+        )
+
+    server_utc_ts = datetime.now(timezone.utc).timestamp()
+    offset_sec = clamp_clock_offset((browser_epoch_ms / 1000.0) - server_utc_ts)
+    return await _apply_clock_sync(
+        request,
+        tz_name=tz_name,
+        offset_seconds=offset_sec,
+        detail=f"Jam aplikasi disamakan dengan browser ({tz_name}, selisih {offset_sec:+d} detik).",
+    )
+
+
+async def handle_admin_clock_sync_nvr(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    cur = request.app[KEY_STATE].settings
+    if cur.demo_mode:
+        return web.json_response(
+            {
+                "ok": False,
+                "detail": "Mode Simulasi aktif. Matikan Mode Simulasi atau gunakan sinkronisasi manual.",
+            },
+            status=400,
+        )
+
+    try:
+        http_port = max(1, min(65535, int(payload.get("http_port", 80))))
+    except (TypeError, ValueError):
+        http_port = 80
+
+    rc = request.app[KEY_RUNTIME_CFG].get()
+    tz_name = normalize_timezone(
+        payload.get("app_timezone", rc.get("app_timezone", DEFAULT_TIMEZONE)),
+        DEFAULT_TIMEZONE,
+    )
+
+    ok, time_str, detail = await fetch_dahua_nvr_time(
+        nvr_ip=cur.nvr_ip,
+        username=cur.nvr_user,
+        password=cur.nvr_pass,
+        http_port=http_port,
+    )
+    if not ok:
+        return web.json_response({"ok": False, "detail": detail}, status=400)
+
+    tz_now = get_app_tz_now(tz_name)
+    nvr_dt = parse_cctv_datetime(time_str, app_timezone=tz_name, reference_now=tz_now)
+    if nvr_dt is None:
+        return web.json_response(
+            {"ok": False, "detail": f"Format waktu NVR tidak dapat diparse: {time_str}"},
+            status=400,
+        )
+
+    offset_sec = clamp_clock_offset((nvr_dt - tz_now).total_seconds())
+    return await _apply_clock_sync(
+        request,
+        tz_name=tz_name,
+        offset_seconds=offset_sec,
+        detail=f"Berhasil sinkron ke jam NVR Dahua ({time_str}, selisih {offset_sec:+d} detik).",
+        extra={"nvr_time": time_str},
+    )
 
 
 async def handle_push_status(request: web.Request) -> web.Response:

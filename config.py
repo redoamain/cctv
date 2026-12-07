@@ -6,10 +6,11 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if TYPE_CHECKING:
     from db import Database
@@ -139,6 +140,16 @@ class Settings:
         )
 
 
+DEFAULT_TIMEZONE = "Asia/Jakarta"
+MAX_CLOCK_OFFSET_SECONDS = 86400
+
+_FIXED_TZ_FALLBACKS: dict[str, timezone] = {
+    "UTC": timezone.utc,
+    "Asia/Jakarta": timezone(timedelta(hours=7), name="WIB"),
+    "Asia/Makassar": timezone(timedelta(hours=8), name="WITA"),
+    "Asia/Jayapura": timezone(timedelta(hours=9), name="WIT"),
+}
+
 DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
     "zone_enabled": False,
     # Normalized coordinates [0..1] for polygon vertices: [[x, y], ...]
@@ -152,14 +163,152 @@ DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
     "cooldown_seconds": 10,
     "sound_alert": True,
     "pwa_enabled": True,
+    "pwa_schedule_enabled": True,
     "telegram_enabled": True,
     "telegram_schedule_enabled": True,
     "telegram_start_time": "16:05",
     "telegram_end_time": "06:00",
+    "app_timezone": DEFAULT_TIMEZONE,
+    "clock_offset_seconds": 0,
+    "grid_layout": "auto",
+    "camera_zones": {},
 }
+
+VALID_GRID_LAYOUTS = {"auto", "1x1", "2x2", "3x3"}
 
 
 _TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
+_TIME_SEC_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?\s*$")
+_DT_RE = re.compile(
+    r"^\s*(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})(?::(\d{2}))?\s*$"
+)
+
+
+def normalize_timezone(value: Any, fallback: str = DEFAULT_TIMEZONE) -> str:
+    """Validate and normalize an IANA timezone name or 'local'."""
+    if not isinstance(value, str):
+        return fallback
+    candidate = value.strip()
+    if not candidate:
+        return fallback
+    if candidate.lower() == "local":
+        return "local"
+    if candidate in _FIXED_TZ_FALLBACKS:
+        return candidate
+    try:
+        ZoneInfo(candidate)
+        return candidate
+    except (ZoneInfoNotFoundError, ValueError):
+        return fallback
+
+
+def clamp_clock_offset(value: Any, fallback: int = 0) -> int:
+    """Parse and clamp manual/CCTV clock offset seconds to [-24h, +24h]."""
+    try:
+        offset = int(round(float(value)))
+    except (TypeError, ValueError):
+        return fallback
+    return max(-MAX_CLOCK_OFFSET_SECONDS, min(MAX_CLOCK_OFFSET_SECONDS, offset))
+
+
+def _resolve_tzinfo(tz_name: str):
+    if tz_name == "local":
+        return datetime.now().astimezone().tzinfo
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return _FIXED_TZ_FALLBACKS.get(tz_name, timezone.utc)
+
+
+def get_app_tz_now(
+    app_timezone: str = DEFAULT_TIMEZONE,
+    base_utc: datetime | None = None,
+) -> datetime:
+    """Return current datetime localized to app_timezone without manual offset."""
+    tz_name = normalize_timezone(app_timezone)
+    if base_utc is None:
+        utc_dt = datetime.now(timezone.utc)
+    elif base_utc.tzinfo is None:
+        utc_dt = base_utc.replace(tzinfo=timezone.utc)
+    else:
+        utc_dt = base_utc.astimezone(timezone.utc)
+
+    if tz_name == "local":
+        return utc_dt.astimezone()
+    return utc_dt.astimezone(_resolve_tzinfo(tz_name))
+
+
+def get_app_now(
+    runtime_cfg: dict[str, Any] | None = None,
+    base_utc: datetime | None = None,
+) -> datetime:
+    """Return effective app datetime using configured timezone and CCTV clock offset."""
+    rc = runtime_cfg or DEFAULT_RUNTIME_CONFIG
+    tz_name = normalize_timezone(rc.get("app_timezone", DEFAULT_TIMEZONE))
+    offset_seconds = clamp_clock_offset(rc.get("clock_offset_seconds", 0))
+    localized = get_app_tz_now(tz_name, base_utc=base_utc)
+    return localized + timedelta(seconds=offset_seconds)
+
+
+def get_timezone_label(dt: datetime, app_timezone: str = DEFAULT_TIMEZONE) -> str:
+    """Return a concise human-readable timezone label such as WIB, WITA, WIT, or UTC."""
+    name = dt.tzname()
+    if name:
+        return name
+    offset = dt.utcoffset()
+    if offset is None:
+        return normalize_timezone(app_timezone)
+    total_min = int(offset.total_seconds() // 60)
+    sign = "+" if total_min >= 0 else "-"
+    abs_min = abs(total_min)
+    hours, mins = divmod(abs_min, 60)
+    return f"UTC{sign}{hours}" if mins == 0 else f"UTC{sign}{hours}:{mins:02d}"
+
+
+def get_wall_epoch_ms(app_now: datetime) -> int:
+    """Convert app wall-clock fields to a UTC-equivalent epoch ms for browser display."""
+    wall_utc = datetime(
+        app_now.year,
+        app_now.month,
+        app_now.day,
+        app_now.hour,
+        app_now.minute,
+        app_now.second,
+        app_now.microsecond,
+        tzinfo=timezone.utc,
+    )
+    return int(wall_utc.timestamp() * 1000)
+
+
+def parse_cctv_datetime(
+    raw: str,
+    app_timezone: str = DEFAULT_TIMEZONE,
+    reference_now: datetime | None = None,
+) -> datetime | None:
+    """Parse 'YYYY-MM-DD HH:MM[:SS]' or 'HH:MM[:SS]' into app_timezone-aware datetime."""
+    if not isinstance(raw, str):
+        return None
+    tz = _resolve_tzinfo(normalize_timezone(app_timezone))
+    m_dt = _DT_RE.match(raw)
+    if m_dt:
+        year, month, day = int(m_dt.group(1)), int(m_dt.group(2)), int(m_dt.group(3))
+        hour, minute = int(m_dt.group(4)), int(m_dt.group(5))
+        second = int(m_dt.group(6) or 0)
+        try:
+            return datetime(year, month, day, hour, minute, second, tzinfo=tz)
+        except ValueError:
+            return None
+
+    m_tm = _TIME_SEC_RE.match(raw)
+    if m_tm:
+        hour, minute = int(m_tm.group(1)), int(m_tm.group(2))
+        second = int(m_tm.group(3) or 0)
+        ref = reference_now or get_app_tz_now(app_timezone)
+        try:
+            return datetime(ref.year, ref.month, ref.day, hour, minute, second, tzinfo=tz)
+        except ValueError:
+            return None
+    return None
 
 
 def normalize_hhmm(value: Any, fallback: str) -> str:
@@ -179,9 +328,10 @@ def is_within_time_window(
     start_hhmm: str,
     end_hhmm: str,
     now: datetime | None = None,
+    runtime_cfg: dict[str, Any] | None = None,
 ) -> bool:
-    """Return True if local time falls within [start, end), supporting overnight windows."""
-    current = now or datetime.now()
+    """Return True if app time falls within [start, end), supporting overnight windows."""
+    current = now or get_app_now(runtime_cfg)
     sh, sm = (int(x) for x in normalize_hhmm(start_hhmm, "16:05").split(":"))
     eh, em = (int(x) for x in normalize_hhmm(end_hhmm, "06:00").split(":"))
     start_min = sh * 60 + sm
@@ -193,6 +343,41 @@ def is_within_time_window(
     if start_min < end_min:
         return start_min <= now_min < end_min
     return now_min >= start_min or now_min < end_min
+
+
+def clean_polygon(poly: Any) -> list[list[float]] | None:
+    """Validate and clamp a normalized polygon [[x, y], ...], returning None if invalid."""
+    if not isinstance(poly, list) or len(poly) < 3:
+        return None
+    cleaned = [
+        [max(0.0, min(1.0, float(pt[0]))), max(0.0, min(1.0, float(pt[1])))]
+        for pt in poly
+        if isinstance(pt, (list, tuple)) and len(pt) == 2
+    ]
+    return cleaned if len(cleaned) >= 3 else None
+
+
+def get_camera_zone(
+    runtime_cfg: dict[str, Any] | None,
+    camera_id: int | str | None = None,
+) -> tuple[bool, list[list[float]]]:
+    """Return (zone_enabled, zone_polygon) for a specific camera, falling back to defaults."""
+    rc = runtime_cfg or DEFAULT_RUNTIME_CONFIG
+    default_enabled = bool(rc.get("zone_enabled", False))
+    default_poly = clean_polygon(rc.get("zone_polygon")) or list(
+        DEFAULT_RUNTIME_CONFIG["zone_polygon"]
+    )
+    if camera_id is None:
+        return default_enabled, default_poly
+    zones = rc.get("camera_zones")
+    if not isinstance(zones, dict):
+        return default_enabled, default_poly
+    entry = zones.get(str(camera_id))
+    if not isinstance(entry, dict):
+        return default_enabled, default_poly
+    z_enabled = bool(entry.get("zone_enabled", default_enabled))
+    z_poly = clean_polygon(entry.get("zone_polygon")) or default_poly
+    return z_enabled, z_poly
 
 
 class RuntimeConfigStore:
@@ -232,6 +417,8 @@ class RuntimeConfigStore:
             updated["sound_alert"] = bool(patch["sound_alert"])
         if "pwa_enabled" in patch:
             updated["pwa_enabled"] = bool(patch["pwa_enabled"])
+        if "pwa_schedule_enabled" in patch:
+            updated["pwa_schedule_enabled"] = bool(patch["pwa_schedule_enabled"])
         if "telegram_enabled" in patch:
             updated["telegram_enabled"] = bool(patch["telegram_enabled"])
         if "telegram_schedule_enabled" in patch:
@@ -246,6 +433,21 @@ class RuntimeConfigStore:
                 patch["telegram_end_time"],
                 updated.get("telegram_end_time", "06:00"),
             )
+        if "app_timezone" in patch:
+            updated["app_timezone"] = normalize_timezone(
+                patch["app_timezone"],
+                updated.get("app_timezone", DEFAULT_TIMEZONE),
+            )
+        if "clock_offset_seconds" in patch:
+            updated["clock_offset_seconds"] = clamp_clock_offset(
+                patch["clock_offset_seconds"],
+                updated.get("clock_offset_seconds", 0),
+            )
+
+        if "grid_layout" in patch:
+            layout = str(patch["grid_layout"]).strip().lower()
+            if layout in VALID_GRID_LAYOUTS:
+                updated["grid_layout"] = layout
 
         if "confidence_threshold" in patch:
             val = float(patch["confidence_threshold"])
@@ -256,15 +458,44 @@ class RuntimeConfigStore:
             updated["cooldown_seconds"] = max(1, min(3600, val))
 
         if "zone_polygon" in patch:
-            poly = patch["zone_polygon"]
-            if isinstance(poly, list) and len(poly) >= 3:
-                cleaned = [
-                    [max(0.0, min(1.0, float(pt[0]))), max(0.0, min(1.0, float(pt[1])))]
-                    for pt in poly
-                    if isinstance(pt, (list, tuple)) and len(pt) == 2
-                ]
-                if len(cleaned) >= 3:
-                    updated["zone_polygon"] = cleaned
+            cleaned = clean_polygon(patch["zone_polygon"])
+            if cleaned is not None:
+                updated["zone_polygon"] = cleaned
+
+        zones = dict(updated.get("camera_zones") or {})
+        raw_zones = patch.get("camera_zones")
+        if isinstance(raw_zones, dict):
+            for cid, zdata in raw_zones.items():
+                if not isinstance(zdata, dict):
+                    continue
+                cur_enabled, cur_poly = get_camera_zone(updated, cid)
+                next_enabled = (
+                    bool(zdata["zone_enabled"])
+                    if "zone_enabled" in zdata
+                    else cur_enabled
+                )
+                next_poly = clean_polygon(zdata.get("zone_polygon")) or cur_poly
+                zones[str(cid)] = {
+                    "zone_enabled": next_enabled,
+                    "zone_polygon": next_poly,
+                }
+
+        cam_zone_upd = patch.get("camera_zone_update")
+        if isinstance(cam_zone_upd, dict) and cam_zone_upd.get("camera_id") is not None:
+            cid = str(cam_zone_upd["camera_id"])
+            cur_enabled, cur_poly = get_camera_zone(updated, cid)
+            next_enabled = (
+                bool(cam_zone_upd["zone_enabled"])
+                if "zone_enabled" in cam_zone_upd
+                else cur_enabled
+            )
+            next_poly = clean_polygon(cam_zone_upd.get("zone_polygon")) or cur_poly
+            zones[cid] = {
+                "zone_enabled": next_enabled,
+                "zone_polygon": next_poly,
+            }
+
+        updated["camera_zones"] = zones
 
         self._data = updated
         if self.db is not None:

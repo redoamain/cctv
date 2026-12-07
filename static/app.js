@@ -1,9 +1,4 @@
 (() => {
-  const videoImg = document.getElementById("videoStream");
-  const overlayCanvas = document.getElementById("overlayCanvas");
-  const ctx = overlayCanvas.getContext("2d");
-  const videoStage = document.getElementById("videoStage");
-
   const captureCanvas = document.createElement("canvas");
   const captureCtx = captureCanvas.getContext("2d");
 
@@ -11,18 +6,23 @@
     liveDot: document.getElementById("liveDot"),
     cameraInfo: document.getElementById("cameraInfo"),
     quickCameraSelect: document.getElementById("quickCameraSelect"),
+    selectedCamBadge: document.getElementById("selectedCamBadge"),
+    gridLayoutSelect: document.getElementById("gridLayoutSelect"),
+    btnCameraPicker: document.getElementById("btnCameraPicker"),
+    visibleCamCount: document.getElementById("visibleCamCount"),
+    cameraPickerMenu: document.getElementById("cameraPickerMenu"),
+    cameraGrid: document.getElementById("cameraGrid"),
     streamBadge: document.getElementById("streamBadge"),
     aiBadge: document.getElementById("aiBadge"),
     fpsBadge: document.getElementById("fpsBadge"),
     pwaBadge: document.getElementById("pwaBadge"),
     telegramBadge: document.getElementById("telegramBadge"),
+    appClockBadge: document.getElementById("appClockBadge"),
     btnInstallPwa: document.getElementById("btnInstallPwa"),
     userTag: document.getElementById("userTag"),
     btnLogout: document.getElementById("btnLogout"),
     alertBanner: document.getElementById("alertBanner"),
     alertTime: document.getElementById("alertTime"),
-    streamOverlayMsg: document.getElementById("streamOverlayMsg"),
-    drawHint: document.getElementById("drawHint"),
     btnDrawZone: document.getElementById("btnDrawZone"),
     btnFinishZone: document.getElementById("btnFinishZone"),
     btnCancelZone: document.getElementById("btnCancelZone"),
@@ -48,33 +48,40 @@
     btnCloseModal: document.getElementById("btnCloseModal"),
   };
 
+  const DEFAULT_POLYGON = [[0.2, 0.25], [0.8, 0.25], [0.8, 0.9], [0.2, 0.9]];
+
   let config = {
     zone_enabled: false,
-    zone_polygon: [[0.2, 0.25], [0.8, 0.25], [0.8, 0.9], [0.2, 0.9]],
+    zone_polygon: DEFAULT_POLYGON,
     confidence_threshold: 0.45,
     cooldown_seconds: 10,
     sound_alert: true,
     pwa_enabled: true,
+    pwa_schedule_enabled: true,
     telegram_enabled: true,
+    grid_layout: "auto",
+    camera_zones: {},
   };
   let deferredInstallPrompt = null;
+  let appClockDeltaMs = null;
+  let appTzLabel = "";
 
   let aiMode = "browser";
   let serverFallbackWarning = "";
   let browserModelState = "loading";
   let cocoModel = null;
-  let currentBoxes = [];
+
+  let camerasList = [];
+  let activeCameraId = null;
+  let selectedCameraId = null;
+  let focusedCameraId = null;
+  const tileStates = new Map(); // camId -> state object
+
   let isDrawingZone = false;
+  let drawingCameraId = null;
   let draftPoints = [];
-  let lastClientPostTs = 0;
   let alertTimer = null;
   let audioCtx = null;
-  let lastStreamState = "";
-  let streamRetryTimer = null;
-  let streamFailCount = 0;
-  let zeroWidthTicks = 0;
-  let snapshotFallbackTimer = null;
-  let useSnapshotFallback = false;
 
   async function apiFetch(url, options = {}) {
     const resp = await fetch(url, options);
@@ -85,70 +92,30 @@
     return resp;
   }
 
-  function reloadVideo(delayMs = 0) {
-    if (useSnapshotFallback) {
-      clearTimeout(snapshotFallbackTimer);
-      snapshotFallbackTimer = setTimeout(() => {
-        if (useSnapshotFallback) {
-          videoImg.src = `/api/frame.jpg?t=${Date.now()}`;
-        }
-      }, delayMs);
-      return;
+  function getCameraZone(camId) {
+    const defEnabled = Boolean(config.zone_enabled);
+    const defPoly =
+      Array.isArray(config.zone_polygon) && config.zone_polygon.length >= 3
+        ? config.zone_polygon
+        : DEFAULT_POLYGON;
+    if (camId == null) return { zone_enabled: defEnabled, zone_polygon: defPoly };
+    const zones = config.camera_zones || {};
+    const entry = zones[String(camId)];
+    if (entry && typeof entry === "object") {
+      return {
+        zone_enabled: entry.zone_enabled !== undefined ? Boolean(entry.zone_enabled) : defEnabled,
+        zone_polygon:
+          Array.isArray(entry.zone_polygon) && entry.zone_polygon.length >= 3
+            ? entry.zone_polygon
+            : defPoly,
+      };
     }
-    scheduleStreamReload(delayMs);
+    const cam = camerasList.find((c) => c.id === camId);
+    if (cam && Array.isArray(cam.zone_polygon) && cam.zone_polygon.length >= 3) {
+      return { zone_enabled: Boolean(cam.zone_enabled), zone_polygon: cam.zone_polygon };
+    }
+    return { zone_enabled: defEnabled, zone_polygon: defPoly };
   }
-
-  function scheduleStreamReload(delayMs = 1500) {
-    if (useSnapshotFallback || streamRetryTimer) return;
-    streamRetryTimer = setTimeout(() => {
-      streamRetryTimer = null;
-      if (useSnapshotFallback) return;
-      videoImg.src = `/api/stream?t=${Date.now()}`;
-    }, delayMs);
-  }
-
-  function startSnapshotFallback() {
-    if (useSnapshotFallback) return;
-    useSnapshotFallback = true;
-    if (streamRetryTimer) {
-      clearTimeout(streamRetryTimer);
-      streamRetryTimer = null;
-    }
-    videoImg.src = `/api/frame.jpg?t=${Date.now()}`;
-  }
-
-  videoImg.addEventListener("load", () => {
-    if (videoImg.naturalWidth > 0) {
-      streamFailCount = 0;
-      zeroWidthTicks = 0;
-    }
-    if (useSnapshotFallback) {
-      clearTimeout(snapshotFallbackTimer);
-      snapshotFallbackTimer = setTimeout(() => {
-        if (useSnapshotFallback) {
-          videoImg.src = `/api/frame.jpg?t=${Date.now()}`;
-        }
-      }, 150);
-    }
-  });
-
-  videoImg.addEventListener("error", () => {
-    if (useSnapshotFallback) {
-      clearTimeout(snapshotFallbackTimer);
-      snapshotFallbackTimer = setTimeout(() => {
-        if (useSnapshotFallback) {
-          videoImg.src = `/api/frame.jpg?t=${Date.now()}`;
-        }
-      }, 1000);
-      return;
-    }
-    streamFailCount += 1;
-    if (streamFailCount >= 3) {
-      startSnapshotFallback();
-    } else {
-      scheduleStreamReload(1500);
-    }
-  });
 
   function pointInPolygon(x, y, polygon) {
     if (!polygon || polygon.length < 3) return false;
@@ -196,15 +163,39 @@
     }
   }
 
-  function showAlertBanner(displayTime) {
-    els.alertTime.textContent = displayTime || new Date().toLocaleTimeString("id-ID");
+  function updateAppClockTick() {
+    if (!els.appClockBadge || appClockDeltaMs === null) return;
+    const d = new Date(Date.now() + appClockDeltaMs);
+    const hh = String(d.getUTCHours()).padStart(2, "0");
+    const mm = String(d.getUTCMinutes()).padStart(2, "0");
+    const ss = String(d.getUTCSeconds()).padStart(2, "0");
+    els.appClockBadge.textContent = appTzLabel ? `${hh}:${mm}:${ss} ${appTzLabel}` : `${hh}:${mm}:${ss}`;
+  }
+
+  function showAlertBanner(displayTime, camLabel = "") {
+    const suffix = camLabel ? `${camLabel} · ` : "";
+    els.alertTime.textContent = `${suffix}${displayTime || new Date().toLocaleTimeString("id-ID")}`;
     els.alertBanner.classList.remove("hidden");
     clearTimeout(alertTimer);
     alertTimer = setTimeout(() => els.alertBanner.classList.add("hidden"), 4500);
   }
 
   function syncControlsFromConfig() {
-    els.chkZoneEnabled.checked = Boolean(config.zone_enabled);
+    const targetId = selectedCameraId ?? activeCameraId;
+    const zone = getCameraZone(targetId);
+    els.chkZoneEnabled.checked = Boolean(zone.zone_enabled);
+
+    const selCam = camerasList.find((c) => c.id === targetId);
+    if (els.selectedCamBadge) {
+      els.selectedCamBadge.textContent = selCam
+        ? `· ${selCam.name} (CH ${selCam.nvr_channel})`
+        : "";
+    }
+
+    if (els.gridLayoutSelect && config.grid_layout) {
+      els.gridLayoutSelect.value = config.grid_layout;
+    }
+
     els.chkSoundAlert.checked = Boolean(config.sound_alert);
     if (els.chkPwaEnabled) {
       els.chkPwaEnabled.checked = config.pwa_enabled !== false;
@@ -235,14 +226,347 @@
     if (resp.ok) {
       config = await resp.json();
       syncControlsFromConfig();
+      applyGridLayoutClass();
     }
   }
 
-  function getImageRenderRect() {
-    const cw = overlayCanvas.width;
-    const ch = overlayCanvas.height;
-    const iw = videoImg.naturalWidth || 640;
-    const ih = videoImg.naturalHeight || 360;
+  // ------------------------------------------------------------------
+  // Multi-Camera Tile Management & Layout
+  // ------------------------------------------------------------------
+  function getVisibleCameras() {
+    if (!camerasList.length) return [];
+    const layout = config.grid_layout || "auto";
+    if (layout === "1x1" || focusedCameraId !== null) {
+      const targetId = focusedCameraId ?? selectedCameraId ?? activeCameraId ?? camerasList[0].id;
+      const single = camerasList.find((c) => c.id === targetId) || camerasList[0];
+      return single ? [single] : [];
+    }
+    const visible = camerasList.filter((c) => c.show_in_grid);
+    if (visible.length > 0) return visible;
+    const fallback = camerasList.find((c) => c.is_active) || camerasList[0];
+    return fallback ? [fallback] : [];
+  }
+
+  function computeGridCols(count, layout) {
+    if (layout === "1x1" || focusedCameraId !== null || count <= 1) return 1;
+    if (layout === "2x2") return 2;
+    if (layout === "3x3") return 3;
+    if (count <= 4) return 2;
+    return 3;
+  }
+
+  function applyGridLayoutClass() {
+    const visible = getVisibleCameras();
+    const cols = computeGridCols(visible.length, config.grid_layout || "auto");
+    els.cameraGrid.className = `camera-grid cols-${cols}`;
+  }
+
+  function reloadTileVideo(state, delayMs = 0) {
+    if (state.useSnapshotFallback) {
+      clearTimeout(state.snapshotFallbackTimer);
+      state.snapshotFallbackTimer = setTimeout(() => {
+        if (state.useSnapshotFallback && tileStates.has(state.cam.id)) {
+          state.imgEl.src = `/api/cameras/${state.cam.id}/frame.jpg?t=${Date.now()}`;
+        }
+      }, delayMs);
+      return;
+    }
+    if (state.streamRetryTimer) return;
+    state.streamRetryTimer = setTimeout(() => {
+      state.streamRetryTimer = null;
+      if (state.useSnapshotFallback || !tileStates.has(state.cam.id)) return;
+      state.imgEl.src = `/api/cameras/${state.cam.id}/stream?t=${Date.now()}`;
+    }, delayMs);
+  }
+
+  function startTileSnapshotFallback(state) {
+    if (state.useSnapshotFallback) return;
+    state.useSnapshotFallback = true;
+    if (state.streamRetryTimer) {
+      clearTimeout(state.streamRetryTimer);
+      state.streamRetryTimer = null;
+    }
+    state.imgEl.src = `/api/cameras/${state.cam.id}/frame.jpg?t=${Date.now()}`;
+  }
+
+  function createTileState(cam) {
+    const tileEl = document.createElement("div");
+    tileEl.className = "camera-tile";
+    tileEl.dataset.cameraId = String(cam.id);
+
+    tileEl.innerHTML = `
+      <div class="tile-head">
+        <div class="tile-head-left">
+          <span class="status-dot"></span>
+          <span class="tile-name"></span>
+          <span class="mono" style="color:var(--text-dim);font-size:10.5px;"></span>
+        </div>
+        <div class="tile-head-right">
+          <span class="tile-roi-pill hidden">ROI</span>
+          <span class="tile-fps">0.0 FPS</span>
+          <button class="tile-focus-btn" type="button" title="Fokus 1 layar / kembali ke grid">Fokus</button>
+        </div>
+      </div>
+      <div class="video-stage">
+        <img alt="Live CCTV Stream" />
+        <canvas></canvas>
+        <div class="draw-hint hidden">
+          Klik minimal 3 titik pada frame ini, lalu tekan <b>Simpan Zona</b>.
+        </div>
+        <div class="stream-overlay hidden">Menghubungkan ke NVR...</div>
+      </div>
+    `;
+
+    const imgEl = tileEl.querySelector("img");
+    const canvasEl = tileEl.querySelector("canvas");
+    const state = {
+      cam,
+      el: tileEl,
+      stageEl: tileEl.querySelector(".video-stage"),
+      imgEl,
+      canvasEl,
+      ctx: canvasEl.getContext("2d"),
+      dotEl: tileEl.querySelector(".status-dot"),
+      nameEl: tileEl.querySelector(".tile-name"),
+      chEl: tileEl.querySelector(".tile-head-left .mono"),
+      roiBadge: tileEl.querySelector(".tile-roi-pill"),
+      fpsEl: tileEl.querySelector(".tile-fps"),
+      focusBtn: tileEl.querySelector(".tile-focus-btn"),
+      drawHintEl: tileEl.querySelector(".draw-hint"),
+      overlayMsgEl: tileEl.querySelector(".stream-overlay"),
+      boxes: [],
+      lastStreamState: "",
+      streamFailCount: 0,
+      zeroWidthTicks: 0,
+      streamRetryTimer: null,
+      snapshotFallbackTimer: null,
+      useSnapshotFallback: false,
+      lastClientPostTs: 0,
+      intrusionTimer: null,
+    };
+
+    imgEl.src = `/api/cameras/${cam.id}/stream?t=${Date.now()}`;
+
+    imgEl.addEventListener("load", () => {
+      if (imgEl.naturalWidth > 0) {
+        state.streamFailCount = 0;
+        state.zeroWidthTicks = 0;
+      }
+      if (state.useSnapshotFallback) {
+        clearTimeout(state.snapshotFallbackTimer);
+        state.snapshotFallbackTimer = setTimeout(() => {
+          if (state.useSnapshotFallback && tileStates.has(state.cam.id)) {
+            imgEl.src = `/api/cameras/${state.cam.id}/frame.jpg?t=${Date.now()}`;
+          }
+        }, 180);
+      }
+    });
+
+    imgEl.addEventListener("error", () => {
+      if (state.useSnapshotFallback) {
+        clearTimeout(state.snapshotFallbackTimer);
+        state.snapshotFallbackTimer = setTimeout(() => {
+          if (state.useSnapshotFallback && tileStates.has(state.cam.id)) {
+            imgEl.src = `/api/cameras/${state.cam.id}/frame.jpg?t=${Date.now()}`;
+          }
+        }, 1000);
+        return;
+      }
+      state.streamFailCount += 1;
+      if (state.streamFailCount >= 3) {
+        startTileSnapshotFallback(state);
+      } else {
+        reloadTileVideo(state, 1500);
+      }
+    });
+
+    tileEl.addEventListener("click", (evt) => {
+      if (evt.target === state.focusBtn) return;
+      selectCamera(state.cam.id);
+    });
+
+    state.focusBtn.addEventListener("click", async (evt) => {
+      evt.stopPropagation();
+      selectCamera(state.cam.id);
+      if (focusedCameraId === state.cam.id || (config.grid_layout === "1x1" && selectedCameraId === state.cam.id)) {
+        focusedCameraId = null;
+        await saveConfig({ grid_layout: "auto" });
+      } else {
+        focusedCameraId = state.cam.id;
+        await saveConfig({ grid_layout: "1x1" });
+      }
+      syncTiles();
+    });
+
+    canvasEl.addEventListener("click", (evt) => {
+      if (!isDrawingZone || drawingCameraId !== state.cam.id) return;
+      evt.stopPropagation();
+      const rect = canvasEl.getBoundingClientRect();
+      const cx = evt.clientX - rect.left;
+      const cy = evt.clientY - rect.top;
+      const { ox, oy, rw, rh } = getTileImageRect(state);
+      const nx = Math.max(0, Math.min(1, (cx - ox) / rw));
+      const ny = Math.max(0, Math.min(1, (cy - oy) / rh));
+      draftPoints.push([Number(nx.toFixed(4)), Number(ny.toFixed(4))]);
+    });
+
+    return state;
+  }
+
+  function destroyTileState(state) {
+    clearTimeout(state.streamRetryTimer);
+    clearTimeout(state.snapshotFallbackTimer);
+    clearTimeout(state.intrusionTimer);
+    state.imgEl.src = "";
+    state.el.remove();
+  }
+
+  function selectCamera(camId) {
+    selectedCameraId = camId;
+    tileStates.forEach((st, id) => {
+      st.el.classList.toggle("selected", id === selectedCameraId);
+    });
+    syncControlsFromConfig();
+  }
+
+  function updateTileStatus(state, cam) {
+    state.cam = cam;
+    state.nameEl.textContent = cam.name;
+    state.chEl.textContent = cam.demo_mode ? `SIM · CH ${cam.nvr_channel}` : `CH ${cam.nvr_channel}`;
+    state.fpsEl.textContent = `${Number(cam.fps || 0).toFixed(1)} FPS`;
+    state.el.classList.toggle("selected", cam.id === selectedCameraId);
+
+    const zone = getCameraZone(cam.id);
+    state.roiBadge.classList.toggle("hidden", !zone.zone_enabled);
+
+    const isFocused = focusedCameraId === cam.id || config.grid_layout === "1x1";
+    state.focusBtn.textContent = isFocused ? "Grid" : "Fokus";
+
+    if (cam.stream_state === "connected" || cam.stream_state === "demo") {
+      state.dotEl.className = "status-dot ok";
+      state.overlayMsgEl.classList.add("hidden");
+      const recovered =
+        state.lastStreamState &&
+        state.lastStreamState !== "connected" &&
+        state.lastStreamState !== "demo";
+      if (recovered) {
+        state.zeroWidthTicks = 0;
+        reloadTileVideo(state, 200);
+      } else if (cam.frames_received > 0 && state.imgEl.naturalWidth === 0) {
+        state.zeroWidthTicks += 1;
+        if (state.zeroWidthTicks >= 2) {
+          state.zeroWidthTicks = 0;
+          state.streamFailCount += 1;
+          if (state.streamFailCount >= 3) {
+            startTileSnapshotFallback(state);
+          } else {
+            reloadTileVideo(state, 300);
+          }
+        }
+      } else if (state.imgEl.naturalWidth > 0) {
+        state.zeroWidthTicks = 0;
+      }
+    } else if (cam.stream_state === "reconnecting" || cam.stream_state === "starting") {
+      state.dotEl.className = "status-dot";
+      state.overlayMsgEl.textContent = `Menghubungkan ${cam.nvr_ip} (CH ${cam.nvr_channel})...`;
+      state.overlayMsgEl.classList.remove("hidden");
+    } else {
+      state.dotEl.className = "status-dot err";
+      state.overlayMsgEl.textContent = `Gagal koneksi: ${cam.last_error || "cek setting NVR di Admin"}`;
+      state.overlayMsgEl.classList.remove("hidden");
+    }
+    state.lastStreamState = cam.stream_state;
+  }
+
+  function syncTiles() {
+    const visible = getVisibleCameras();
+    const visibleIds = visible.map((c) => c.id);
+    if (els.visibleCamCount) {
+      els.visibleCamCount.textContent = String(visible.length);
+    }
+
+    if (selectedCameraId === null || !visibleIds.includes(selectedCameraId)) {
+      selectedCameraId = visibleIds.includes(activeCameraId) ? activeCameraId : (visibleIds[0] ?? null);
+    }
+
+    const currentIds = Array.from(tileStates.keys());
+    const needsRebuild =
+      currentIds.length !== visibleIds.length ||
+      currentIds.some((id, idx) => id !== visibleIds[idx]);
+
+    if (needsRebuild) {
+      const visibleSet = new Set(visibleIds);
+      for (const [id, st] of tileStates.entries()) {
+        if (!visibleSet.has(id)) {
+          destroyTileState(st);
+          tileStates.delete(id);
+        }
+      }
+      visible.forEach((cam) => {
+        let st = tileStates.get(cam.id);
+        if (!st) {
+          st = createTileState(cam);
+          tileStates.set(cam.id, st);
+        }
+        els.cameraGrid.appendChild(st.el);
+      });
+    }
+
+    visible.forEach((cam) => {
+      const st = tileStates.get(cam.id);
+      if (st) updateTileStatus(st, cam);
+    });
+    applyGridLayoutClass();
+    syncControlsFromConfig();
+  }
+
+  function renderCameraPickerMenu() {
+    if (!els.cameraPickerMenu) return;
+    els.cameraPickerMenu.innerHTML = "";
+    if (!camerasList.length) {
+      els.cameraPickerMenu.innerHTML = '<div class="empty-state" style="padding:12px;">Belum ada kamera.</div>';
+      return;
+    }
+    camerasList.forEach((cam) => {
+      const row = document.createElement("div");
+      row.className = "camera-picker-item";
+      row.innerHTML = `
+        <label>
+          <input type="checkbox" ${cam.show_in_grid ? "checked" : ""} />
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${cam.name} (CH ${cam.nvr_channel})</span>
+        </label>
+      `;
+      const chk = row.querySelector("input");
+      chk.addEventListener("change", async () => {
+        const resp = await apiFetch(`/api/cameras/${cam.id}/grid`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ show_in_grid: chk.checked }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          chk.checked = !chk.checked;
+          if (data.error) alert(data.error);
+          return;
+        }
+        if (config.grid_layout === "1x1") {
+          focusedCameraId = null;
+          await saveConfig({ grid_layout: "auto" });
+        }
+        await refreshStatus();
+      });
+      els.cameraPickerMenu.appendChild(row);
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Overlay Drawing & Browser AI Loop
+  // ------------------------------------------------------------------
+  function getTileImageRect(state) {
+    const cw = state.canvasEl.width;
+    const ch = state.canvasEl.height;
+    const iw = state.imgEl.naturalWidth || 640;
+    const ih = state.imgEl.naturalHeight || 360;
     const scale = Math.min(cw / iw, ch / ih);
     const rw = iw * scale;
     const rh = ih * scale;
@@ -251,19 +575,24 @@
     return { ox, oy, rw, rh };
   }
 
-  function drawOverlay() {
-    const rect = videoStage.getBoundingClientRect();
-    if (overlayCanvas.width !== Math.round(rect.width) || overlayCanvas.height !== Math.round(rect.height)) {
-      overlayCanvas.width = Math.max(1, Math.round(rect.width));
-      overlayCanvas.height = Math.max(1, Math.round(rect.height));
+  function drawTileOverlay(state) {
+    const rect = state.stageEl.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    if (state.canvasEl.width !== w || state.canvasEl.height !== h) {
+      state.canvasEl.width = w;
+      state.canvasEl.height = h;
     }
 
-    ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-    const { ox, oy, rw, rh } = getImageRenderRect();
-    const anyIntruding = currentBoxes.some((b) => b.in_zone);
+    const ctx = state.ctx;
+    ctx.clearRect(0, 0, w, h);
+    const { ox, oy, rw, rh } = getTileImageRect(state);
+    const zone = getCameraZone(state.cam.id);
+    const drawingHere = isDrawingZone && drawingCameraId === state.cam.id;
+    const anyIntruding = state.boxes.some((b) => b.in_zone);
 
-    const activePoly = isDrawingZone ? draftPoints : config.zone_polygon;
-    if ((config.zone_enabled || isDrawingZone) && activePoly && activePoly.length > 0) {
+    const activePoly = drawingHere ? draftPoints : zone.zone_polygon;
+    if ((zone.zone_enabled || drawingHere) && activePoly && activePoly.length > 0) {
       ctx.save();
       ctx.beginPath();
       activePoly.forEach(([nx, ny], idx) => {
@@ -272,16 +601,16 @@
         if (idx === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       });
-      if (!isDrawingZone && activePoly.length >= 3) {
+      if (!drawingHere && activePoly.length >= 3) {
         ctx.closePath();
         ctx.fillStyle = anyIntruding ? "rgba(239, 68, 68, 0.18)" : "rgba(59, 130, 246, 0.12)";
         ctx.fill();
       }
       ctx.lineWidth = 2;
-      ctx.strokeStyle = isDrawingZone ? "#60a5fa" : anyIntruding ? "#ef4444" : "#3b82f6";
+      ctx.strokeStyle = drawingHere ? "#60a5fa" : anyIntruding ? "#ef4444" : "#3b82f6";
       ctx.stroke();
 
-      if (isDrawingZone) {
+      if (drawingHere) {
         activePoly.forEach(([nx, ny]) => {
           ctx.beginPath();
           ctx.arc(ox + nx * rw, oy + ny * rh, 4.5, 0, Math.PI * 2);
@@ -292,7 +621,7 @@
       ctx.restore();
     }
 
-    currentBoxes.forEach((item) => {
+    state.boxes.forEach((item) => {
       const [x1, y1, x2, y2] = item.box;
       const px = ox + x1 * rw;
       const py = oy + y1 * rh;
@@ -316,55 +645,66 @@
       ctx.fillText(label, px + 5, labelY + 12);
       ctx.restore();
     });
+  }
 
-    requestAnimationFrame(drawOverlay);
+  function drawAllOverlays() {
+    tileStates.forEach((state) => drawTileOverlay(state));
+    requestAnimationFrame(drawAllOverlays);
   }
 
   async function detectLoop() {
-    if (aiMode === "browser" && cocoModel && videoImg.naturalWidth > 0) {
-      try {
-        const w = videoImg.naturalWidth;
-        const h = videoImg.naturalHeight;
-        if (captureCanvas.width !== w || captureCanvas.height !== h) {
-          captureCanvas.width = w;
-          captureCanvas.height = h;
-        }
-        captureCtx.drawImage(videoImg, 0, 0, w, h);
+    if (aiMode === "browser" && cocoModel) {
+      for (const state of tileStates.values()) {
+        if (state.imgEl.naturalWidth <= 0) continue;
+        try {
+          const w = state.imgEl.naturalWidth;
+          const h = state.imgEl.naturalHeight;
+          if (captureCanvas.width !== w || captureCanvas.height !== h) {
+            captureCanvas.width = w;
+            captureCanvas.height = h;
+          }
+          captureCtx.drawImage(state.imgEl, 0, 0, w, h);
 
-        const preds = await cocoModel.detect(captureCanvas);
-        const threshold = config.confidence_threshold || 0.45;
-        const persons = preds
-          .filter((p) => p.class === "person" && p.score >= threshold)
-          .map((p) => {
-            const [bx, by, bw, bh] = p.bbox;
-            const normBox = [
-              Math.max(0, bx / w),
-              Math.max(0, by / h),
-              Math.min(1, (bx + bw) / w),
-              Math.min(1, (by + bh) / h),
-            ];
-            return {
-              label: "person",
-              score: p.score,
-              box: normBox,
-              in_zone: boxEntersZone(normBox, config.zone_polygon, config.zone_enabled),
-            };
-          });
+          const preds = await cocoModel.detect(captureCanvas);
+          const threshold = config.confidence_threshold || 0.45;
+          const zone = getCameraZone(state.cam.id);
+          const persons = preds
+            .filter((p) => p.class === "person" && p.score >= threshold)
+            .map((p) => {
+              const [bx, by, bw, bh] = p.bbox;
+              const normBox = [
+                Math.max(0, bx / w),
+                Math.max(0, by / h),
+                Math.min(1, (bx + bw) / w),
+                Math.min(1, (by + bh) / h),
+              ];
+              return {
+                label: "person",
+                score: p.score,
+                box: normBox,
+                in_zone: boxEntersZone(normBox, zone.zone_polygon, zone.zone_enabled),
+              };
+            });
 
-        currentBoxes = persons;
-        const intruding = persons.filter((p) => p.in_zone);
-        const now = Date.now();
-        if (intruding.length > 0 && now - lastClientPostTs > 1500) {
-          lastClientPostTs = now;
-          const frameB64 = captureCanvas.toDataURL("image/jpeg", 0.85);
-          apiFetch("/api/events", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ boxes: intruding, frame_b64: frameB64 }),
-          }).catch(() => {});
+          state.boxes = persons;
+          const intruding = persons.filter((p) => p.in_zone);
+          const now = Date.now();
+          if (intruding.length > 0 && now - state.lastClientPostTs > 1500) {
+            state.lastClientPostTs = now;
+            const frameB64 = captureCanvas.toDataURL("image/jpeg", 0.85);
+            apiFetch("/api/events", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                camera_id: state.cam.id,
+                boxes: intruding,
+                frame_b64: frameB64,
+              }),
+            }).catch(() => {});
+          }
+        } catch (_) {
+          // Skip single-frame inference glitch cleanly
         }
-      } catch (_) {
-        // Skip single-frame inference glitch cleanly
       }
     }
     setTimeout(detectLoop, 220);
@@ -415,6 +755,7 @@
 
     els.eventsList.innerHTML = "";
     events.forEach((ev) => {
+      const camLabel = ev.camera_name ? `${ev.camera_name} · CH ${ev.channel}` : `CH ${ev.channel}`;
       const card = document.createElement("div");
       card.className = "event-row";
       card.innerHTML = `
@@ -422,19 +763,19 @@
         <div class="event-meta">
           <strong>${ev.person_count} Manusia Masuk</strong>
           <span>${ev.display_time}</span>
-          <span>CH ${ev.channel} · ${Math.round((ev.max_confidence || 0) * 100)}%</span>
+          <span>${camLabel} · ${Math.round((ev.max_confidence || 0) * 100)}%</span>
         </div>
       `;
       card.addEventListener("click", () => {
         els.modalImg.src = ev.snapshot_url;
-        els.modalTitle.textContent = `CH ${ev.channel} — ${ev.display_time} (${ev.person_count} orang)`;
+        els.modalTitle.textContent = `${camLabel} — ${ev.display_time} (${ev.person_count} orang)`;
         els.snapshotModal.classList.remove("hidden");
       });
       els.eventsList.appendChild(card);
     });
   }
 
-  function syncQuickCameraSelect(cameras, activeCameraId, currentIp, currentChannel) {
+  function syncQuickCameraSelect(cameras, activeCamId, currentIp, currentChannel) {
     const sel = els.quickCameraSelect;
     const prevVal = sel.value;
     sel.innerHTML = "";
@@ -452,7 +793,7 @@
       const opt = document.createElement("option");
       opt.value = String(cam.id);
       opt.textContent = `${cam.name} (${cam.nvr_ip} · CH ${cam.nvr_channel})`;
-      if (cam.is_active || (activeCameraId && cam.id === activeCameraId)) {
+      if (cam.is_active || (activeCamId && cam.id === activeCamId)) {
         opt.selected = true;
         matchedActive = true;
       }
@@ -479,52 +820,39 @@
       const st = await resp.json();
 
       aiMode = st.ai_mode || "browser";
-      const modeTag = st.demo_mode ? "SIMULASI" : st.nvr_ip;
-      els.cameraInfo.textContent = `${modeTag} · CH ${st.channel} · ${st.subtype === 0 ? "MAIN" : "SUB"}`;
+      camerasList = Array.isArray(st.cameras) ? st.cameras : [];
+      activeCameraId = st.active_camera_id ?? null;
+
+      const visibleCams = getVisibleCameras();
+      if (visibleCams.length > 1) {
+        els.cameraInfo.textContent = `${visibleCams.length} Kamera Aktif · ${st.demo_mode ? "SIMULASI" : st.nvr_ip}`;
+      } else {
+        const modeTag = st.demo_mode ? "SIMULASI" : st.nvr_ip;
+        els.cameraInfo.textContent = `${modeTag} · CH ${st.channel} · ${st.subtype === 0 ? "MAIN" : "SUB"}`;
+      }
       els.fpsBadge.textContent = `${Number(st.fps || 0).toFixed(1)} FPS`;
       if (st.user?.username) {
         els.userTag.textContent = st.user.username;
       }
-      syncQuickCameraSelect(st.cameras, st.active_camera_id, st.nvr_ip, st.channel);
+      syncQuickCameraSelect(camerasList, activeCameraId, st.nvr_ip, st.channel);
+      renderCameraPickerMenu();
+      syncTiles();
 
-      if (st.stream_state === "connected" || st.stream_state === "demo") {
+      const anyLive = visibleCams.some((c) => c.stream_state === "connected" || c.stream_state === "demo");
+      const anyConnecting = visibleCams.some((c) => c.stream_state === "reconnecting" || c.stream_state === "starting");
+      if (anyLive || st.stream_state === "connected" || st.stream_state === "demo") {
         els.streamBadge.textContent = st.demo_mode ? "SIMULASI" : "LIVE";
         els.streamBadge.className = "status-text ok";
         els.liveDot.className = "status-dot ok";
-        els.streamOverlayMsg.classList.add("hidden");
-        const recoveredFromDisconnect =
-          lastStreamState && lastStreamState !== "connected" && lastStreamState !== "demo";
-        if (recoveredFromDisconnect) {
-          zeroWidthTicks = 0;
-          reloadVideo(200);
-        } else if (st.frames_received > 0 && videoImg.naturalWidth === 0) {
-          zeroWidthTicks += 1;
-          if (zeroWidthTicks >= 2) {
-            zeroWidthTicks = 0;
-            streamFailCount += 1;
-            if (streamFailCount >= 3) {
-              startSnapshotFallback();
-            } else {
-              scheduleStreamReload(300);
-            }
-          }
-        } else if (videoImg.naturalWidth > 0) {
-          zeroWidthTicks = 0;
-        }
-      } else if (st.stream_state === "reconnecting" || st.stream_state === "starting") {
+      } else if (anyConnecting || st.stream_state === "reconnecting" || st.stream_state === "starting") {
         els.streamBadge.textContent = "MENGHUBUNGKAN";
         els.streamBadge.className = "status-text warn";
         els.liveDot.className = "status-dot";
-        els.streamOverlayMsg.textContent = `Menghubungkan ke ${st.nvr_ip} (CH ${st.channel})...`;
-        els.streamOverlayMsg.classList.remove("hidden");
       } else {
         els.streamBadge.textContent = "ERROR";
         els.streamBadge.className = "status-text err";
         els.liveDot.className = "status-dot err";
-        els.streamOverlayMsg.textContent = `Gagal koneksi NVR: ${st.last_error || "cek IP/channel/password di Admin"}`;
-        els.streamOverlayMsg.classList.remove("hidden");
       }
-      lastStreamState = st.stream_state;
 
       if (aiMode === "server") {
         serverFallbackWarning = "";
@@ -537,6 +865,23 @@
         serverFallbackWarning = "";
         if (browserModelState === "ready") {
           updateBrowserAiBadge("AI: BROWSER", "ok");
+        }
+      }
+
+      if (typeof st.app_wall_epoch_ms === "number") {
+        appClockDeltaMs = st.app_wall_epoch_ms - Date.now();
+        appTzLabel = st.app_tz_label || "";
+        updateAppClockTick();
+      }
+
+      if (els.telegramScheduleDesc) {
+        if (st.telegram_schedule_enabled === false) {
+          els.telegramScheduleDesc.textContent = "Jadwal: 24 jam (ubah di Admin).";
+        } else {
+          const sTime = st.telegram_start_time || "16:05";
+          const eTime = st.telegram_end_time || "06:00";
+          const stateTxt = st.telegram_in_schedule ? "Aktif" : "Di luar jam";
+          els.telegramScheduleDesc.textContent = `Jadwal: ${sTime} - ${eTime} (${stateTxt})`;
         }
       }
 
@@ -553,12 +898,9 @@
       updatePwaUi(st);
     } catch (err) {
       if (err && err.message === "Unauthorized") return;
-      lastStreamState = "offline";
       els.streamBadge.textContent = "OFFLINE";
       els.streamBadge.className = "status-text err";
       els.liveDot.className = "status-dot err";
-      els.streamOverlayMsg.textContent = "Koneksi ke server terputus, mencoba ulang...";
-      els.streamOverlayMsg.classList.remove("hidden");
     }
   }
 
@@ -570,13 +912,23 @@
         const data = JSON.parse(msg.data);
         if (data.type === "intrusion") {
           playAlertSound();
-          showAlertBanner(data.event?.display_time);
-          if (config.pwa_enabled !== false && window.cctvPwa && data.event) {
-            const ev = data.event;
-            const zoneNote = config.zone_enabled ? "di dalam zona pantau" : "di area kamera";
+          const ev = data.event || {};
+          const camLabel = ev.camera_name ? `${ev.camera_name} (CH ${ev.channel})` : `CH ${ev.channel || "-"}`;
+          showAlertBanner(ev.display_time, camLabel);
+
+          const tile = tileStates.get(data.camera_id ?? ev.camera_id);
+          if (tile) {
+            tile.el.classList.add("intruding");
+            clearTimeout(tile.intrusionTimer);
+            tile.intrusionTimer = setTimeout(() => tile.el.classList.remove("intruding"), 3000);
+          }
+
+          const pwaAllowed = data.pwa_notify !== false && config.pwa_enabled !== false;
+          if (pwaAllowed && window.cctvPwa && data.event) {
+            const zoneNote = ev.zone_enabled ? "di dalam zona pantau" : "di area kamera";
             window.cctvPwa
               .showNotification({
-                title: `PERINGATAN CCTV (Channel ${ev.channel || "-"})`,
+                title: `PERINGATAN CCTV · ${camLabel}`,
                 body: `Terdeteksi ${ev.person_count || 1} manusia ${zoneNote} · ${ev.display_time || ""} (${Math.round((ev.max_confidence || 0) * 100)}%)`,
                 tag: `cctv-intrusion-${ev.id}`,
                 image: ev.snapshot_url || "",
@@ -587,18 +939,29 @@
           }
           fetchEvents();
         } else if (data.type === "detections" && aiMode === "server") {
-          currentBoxes = (data.boxes || []).map((b) => ({
-            ...b,
-            in_zone: boxEntersZone(b.box, config.zone_polygon, config.zone_enabled),
-          }));
+          const targetId = data.camera_id ?? activeCameraId ?? selectedCameraId;
+          const tile = tileStates.get(targetId);
+          if (tile) {
+            const zone = getCameraZone(targetId);
+            tile.boxes = (data.boxes || []).map((b) => ({
+              ...b,
+              in_zone: boxEntersZone(b.box, zone.zone_polygon, zone.zone_enabled),
+            }));
+          }
         } else if (data.type === "config") {
           config = data.config;
           syncControlsFromConfig();
+          applyGridLayoutClass();
+          refreshStatus();
+        } else if (data.type === "cameras_updated") {
+          refreshStatus();
         } else if (data.type === "events_cleared") {
           renderEvents([]);
         } else if (data.type === "stream_reconfigured") {
-          currentBoxes = [];
-          reloadVideo(250);
+          tileStates.forEach((st) => {
+            st.boxes = [];
+            reloadTileVideo(st, 250);
+          });
           refreshStatus();
         }
       } catch (_) {}
@@ -608,24 +971,17 @@
 
   function setDrawingMode(active) {
     isDrawingZone = active;
+    drawingCameraId = active ? (selectedCameraId ?? activeCameraId) : null;
     draftPoints = [];
-    videoStage.classList.toggle("drawing", active);
-    els.drawHint.classList.toggle("hidden", !active);
+    tileStates.forEach((st, id) => {
+      const activeHere = active && id === drawingCameraId;
+      st.stageEl.classList.toggle("drawing", activeHere);
+      st.drawHintEl.classList.toggle("hidden", !activeHere);
+    });
     els.btnFinishZone.classList.toggle("hidden", !active);
     els.btnCancelZone.classList.toggle("hidden", !active);
     els.btnDrawZone.classList.toggle("hidden", active);
   }
-
-  overlayCanvas.addEventListener("click", (evt) => {
-    if (!isDrawingZone) return;
-    const rect = overlayCanvas.getBoundingClientRect();
-    const cx = evt.clientX - rect.left;
-    const cy = evt.clientY - rect.top;
-    const { ox, oy, rw, rh } = getImageRenderRect();
-    const nx = Math.max(0, Math.min(1, (cx - ox) / rw));
-    const ny = Math.max(0, Math.min(1, (cy - oy) / rh));
-    draftPoints.push([Number(nx.toFixed(4)), Number(ny.toFixed(4))]);
-  });
 
   els.btnDrawZone.addEventListener("click", () => setDrawingMode(true));
   els.btnCancelZone.addEventListener("click", () => setDrawingMode(false));
@@ -634,15 +990,47 @@
       alert("Klik minimal 3 titik untuk membuat area zona.");
       return;
     }
+    const targetId = drawingCameraId ?? selectedCameraId ?? activeCameraId;
     const poly = [...draftPoints];
     setDrawingMode(false);
-    await saveConfig({ zone_polygon: poly, zone_enabled: true });
+    await saveConfig({
+      camera_id: targetId,
+      zone_polygon: poly,
+      zone_enabled: true,
+    });
   });
 
-  els.btnResetZone.addEventListener("click", () =>
-    saveConfig({ zone_polygon: [[0.2, 0.25], [0.8, 0.25], [0.8, 0.9], [0.2, 0.9]], zone_enabled: true })
-  );
+  els.btnResetZone.addEventListener("click", () => {
+    const targetId = selectedCameraId ?? activeCameraId;
+    saveConfig({
+      camera_id: targetId,
+      zone_polygon: DEFAULT_POLYGON,
+      zone_enabled: true,
+    });
+  });
   els.btnTestSound.addEventListener("click", playAlertSound);
+
+  els.gridLayoutSelect.addEventListener("change", async () => {
+    const val = els.gridLayoutSelect.value;
+    if (val !== "1x1") focusedCameraId = null;
+    await saveConfig({ grid_layout: val });
+    syncTiles();
+  });
+
+  els.btnCameraPicker.addEventListener("click", (evt) => {
+    evt.stopPropagation();
+    els.cameraPickerMenu.classList.toggle("hidden");
+  });
+  document.addEventListener("click", (evt) => {
+    if (
+      els.cameraPickerMenu &&
+      !els.cameraPickerMenu.classList.contains("hidden") &&
+      !els.cameraPickerMenu.contains(evt.target) &&
+      evt.target !== els.btnCameraPicker
+    ) {
+      els.cameraPickerMenu.classList.add("hidden");
+    }
+  });
 
   function updatePwaUi(st = null) {
     const pwaOn = config.pwa_enabled !== false;
@@ -659,15 +1047,29 @@
     }
 
     if (perm === "granted") {
-      els.pwaBadge.textContent = subCount && subCount > 0 ? `PWA: AKTIF (${subCount})` : "PWA: AKTIF";
-      els.pwaBadge.className = "status-text ok";
+      const outsideSchedule =
+        st &&
+        st.telegram_schedule_enabled &&
+        st.pwa_schedule_enabled &&
+        !st.pwa_in_schedule;
+      if (outsideSchedule) {
+        els.pwaBadge.textContent = "PWA: JADWAL";
+        els.pwaBadge.className = "status-text warn";
+      } else {
+        els.pwaBadge.textContent = subCount && subCount > 0 ? `PWA: AKTIF (${subCount})` : "PWA: AKTIF";
+        els.pwaBadge.className = "status-text ok";
+      }
       els.btnEnablePwa.textContent = "Tes Notif PWA";
       els.btnEnablePwa.className = "btn btn-ghost btn-sm";
       if (els.pwaControlDesc) {
-        els.pwaControlDesc.textContent =
-          subCount && subCount > 0
-            ? "Aktif (Push background + popup browser)."
-            : "Aktif (popup saat aplikasi/tab terbuka).";
+        if (outsideSchedule) {
+          els.pwaControlDesc.textContent = `Di luar jadwal (${st.telegram_start_time} - ${st.telegram_end_time}).`;
+        } else {
+          els.pwaControlDesc.textContent =
+            subCount && subCount > 0
+              ? "Aktif (Push background + popup browser)."
+              : "Aktif (popup saat aplikasi/tab terbuka).";
+        }
       }
     } else if (perm === "denied") {
       els.pwaBadge.textContent = "PWA: BLOKIR";
@@ -731,7 +1133,10 @@
   });
 
   els.chkZoneEnabled.addEventListener("change", () =>
-    saveConfig({ zone_enabled: els.chkZoneEnabled.checked })
+    saveConfig({
+      camera_id: selectedCameraId ?? activeCameraId,
+      zone_enabled: els.chkZoneEnabled.checked,
+    })
   );
   els.chkSoundAlert.addEventListener("change", () =>
     saveConfig({ sound_alert: els.chkSoundAlert.checked })
@@ -766,11 +1171,13 @@
   });
 
   els.quickCameraSelect.addEventListener("change", async () => {
-    const camId = els.quickCameraSelect.value;
+    const camId = Number(els.quickCameraSelect.value);
     if (!camId) return;
     await apiFetch(`/api/admin/cameras/${camId}/activate`, { method: "POST" });
-    currentBoxes = [];
-    reloadVideo(250);
+    selectedCameraId = camId;
+    if (config.grid_layout === "1x1") {
+      focusedCameraId = camId;
+    }
     await refreshStatus();
   });
 
@@ -798,7 +1205,8 @@
     await refreshStatus();
     await fetchEvents();
     connectWebSocket();
-    requestAnimationFrame(drawOverlay);
+    requestAnimationFrame(drawAllOverlays);
+    setInterval(updateAppClockTick, 1000);
     setInterval(refreshStatus, 3000);
     loadBrowserModel().then(detectLoop);
   }

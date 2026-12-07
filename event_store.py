@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image, ImageDraw
 
-from config import EVENTS_FILE, SNAPSHOT_DIR
+from config import EVENTS_FILE, SNAPSHOT_DIR, get_app_now
 
 if TYPE_CHECKING:
     from db import Database
@@ -38,7 +38,7 @@ class EventStore:
             self._events: list[dict[str, Any]] = self._load_events()
         else:
             self._events = []
-        self._last_trigger_ts: float = 0.0
+        self._last_trigger_by_key: dict[str, float] = {}
 
     def _load_events(self) -> list[dict[str, Any]]:
         if not self.events_file.exists():
@@ -60,8 +60,8 @@ class EventStore:
             return self.db.list_events(limit=limit)
         return self._events[:limit]
 
-    def can_trigger(self, cooldown_seconds: int) -> bool:
-        return (time.monotonic() - self._last_trigger_ts) >= cooldown_seconds
+    def can_trigger(self, cooldown_seconds: int, trigger_key: str = "default") -> bool:
+        return (time.monotonic() - self._last_trigger_by_key.get(trigger_key, 0.0)) >= cooldown_seconds
 
     def clear(self) -> None:
         if self.db is not None:
@@ -81,13 +81,17 @@ class EventStore:
         zone_enabled: bool,
         cooldown_seconds: int,
         source: str = "browser",
+        event_time: datetime | None = None,
+        camera_id: int | None = None,
+        camera_name: str = "",
     ) -> tuple[dict[str, Any] | None, Path | None]:
-        """Save an annotated snapshot and event record if cooldown has elapsed."""
-        if not intruding_boxes or not self.can_trigger(cooldown_seconds):
+        """Save an annotated snapshot and event record if cooldown has elapsed for this camera."""
+        trigger_key = f"cam:{camera_id}" if camera_id is not None else f"ch:{channel}"
+        if not intruding_boxes or not self.can_trigger(cooldown_seconds, trigger_key=trigger_key):
             return None, None
 
-        self._last_trigger_ts = time.monotonic()
-        now = datetime.now()
+        self._last_trigger_by_key[trigger_key] = time.monotonic()
+        now = event_time or get_app_now()
         event_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         filename = f"{event_id}.jpg"
         snapshot_path = self.snapshot_dir / filename
@@ -101,6 +105,8 @@ class EventStore:
             "timestamp": now.isoformat(timespec="seconds"),
             "display_time": now.strftime("%d %b %Y %H:%M:%S"),
             "channel": channel,
+            "camera_id": camera_id,
+            "camera_name": camera_name,
             "person_count": len(intruding_boxes),
             "max_confidence": round(max_conf, 2),
             "zone_enabled": zone_enabled,

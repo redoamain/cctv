@@ -99,6 +99,7 @@ class Database:
                     nvr_pass TEXT NOT NULL DEFAULT '',
                     demo_mode INTEGER NOT NULL DEFAULT 0,
                     is_active INTEGER NOT NULL DEFAULT 0,
+                    show_in_grid INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
 
@@ -113,6 +114,8 @@ class Database:
                     timestamp TEXT NOT NULL,
                     display_time TEXT NOT NULL,
                     channel INTEGER NOT NULL,
+                    camera_id INTEGER,
+                    camera_name TEXT NOT NULL DEFAULT '',
                     person_count INTEGER NOT NULL,
                     max_confidence REAL NOT NULL,
                     zone_enabled INTEGER NOT NULL,
@@ -135,6 +138,15 @@ class Database:
                 );
                 """
             )
+            self._ensure_column(conn, "camera_presets", "show_in_grid", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "events", "camera_id", "INTEGER")
+            self._ensure_column(conn, "events", "camera_name", "TEXT NOT NULL DEFAULT ''")
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def seed_initial_data(
         self,
@@ -336,24 +348,24 @@ class Database:
                 [(k, str(v), now) for k, v in updates.items()],
             )
 
-    def list_cameras(self) -> list[dict[str, Any]]:
+    def list_cameras(self, include_secret: bool = False) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT id, name, nvr_ip, nvr_rtsp_port, nvr_channel, nvr_subtype,
-                       nvr_user, nvr_pass, demo_mode, is_active, updated_at
+                       nvr_user, nvr_pass, demo_mode, is_active, show_in_grid, updated_at
                 FROM camera_presets
                 ORDER BY is_active DESC, nvr_channel ASC, id ASC
                 """
             ).fetchall()
-            return [self._camera_row_to_dict(r) for r in rows]
+            return [self._camera_row_to_dict(r, include_secret=include_secret) for r in rows]
 
     def get_camera(self, camera_id: int, include_secret: bool = False) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT id, name, nvr_ip, nvr_rtsp_port, nvr_channel, nvr_subtype,
-                       nvr_user, nvr_pass, demo_mode, is_active, updated_at
+                       nvr_user, nvr_pass, demo_mode, is_active, show_in_grid, updated_at
                 FROM camera_presets WHERE id = ?
                 """,
                 (camera_id,),
@@ -375,7 +387,7 @@ class Database:
         with self._lock, self._connect() as conn:
             if camera_id is not None:
                 existing = conn.execute(
-                    "SELECT nvr_pass FROM camera_presets WHERE id = ?", (camera_id,)
+                    "SELECT nvr_pass, show_in_grid FROM camera_presets WHERE id = ?", (camera_id,)
                 ).fetchone()
                 if existing is None:
                     raise KeyError(camera_id)
@@ -386,11 +398,16 @@ class Database:
                 )
                 if payload.get("clear_nvr_pass"):
                     nvr_pass = ""
+                show_in_grid = (
+                    (1 if bool(payload["show_in_grid"]) else 0)
+                    if "show_in_grid" in payload
+                    else int(existing["show_in_grid"])
+                )
                 conn.execute(
                     """
                     UPDATE camera_presets
                     SET name = ?, nvr_ip = ?, nvr_rtsp_port = ?, nvr_channel = ?, nvr_subtype = ?,
-                        nvr_user = ?, nvr_pass = ?, demo_mode = ?, updated_at = ?
+                        nvr_user = ?, nvr_pass = ?, demo_mode = ?, show_in_grid = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -402,6 +419,7 @@ class Database:
                         nvr_user,
                         nvr_pass,
                         demo_mode,
+                        show_in_grid,
                         now,
                         camera_id,
                     ),
@@ -409,11 +427,12 @@ class Database:
                 target_id = camera_id
             else:
                 nvr_pass = str(payload.get("nvr_pass", ""))
+                show_in_grid = 1 if bool(payload.get("show_in_grid", True)) else 0
                 cur = conn.execute(
                     """
                     INSERT INTO camera_presets
-                        (name, nvr_ip, nvr_rtsp_port, nvr_channel, nvr_subtype, nvr_user, nvr_pass, demo_mode, is_active, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        (name, nvr_ip, nvr_rtsp_port, nvr_channel, nvr_subtype, nvr_user, nvr_pass, demo_mode, is_active, show_in_grid, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
                     (
                         name,
@@ -424,6 +443,7 @@ class Database:
                         nvr_user,
                         nvr_pass,
                         demo_mode,
+                        show_in_grid,
                         now,
                     ),
                 )
@@ -432,7 +452,7 @@ class Database:
             row = conn.execute(
                 """
                 SELECT id, name, nvr_ip, nvr_rtsp_port, nvr_channel, nvr_subtype,
-                       nvr_user, nvr_pass, demo_mode, is_active, updated_at
+                       nvr_user, nvr_pass, demo_mode, is_active, show_in_grid, updated_at
                 FROM camera_presets WHERE id = ?
                 """,
                 (target_id,),
@@ -446,7 +466,7 @@ class Database:
             row = conn.execute(
                 """
                 SELECT id, name, nvr_ip, nvr_rtsp_port, nvr_channel, nvr_subtype,
-                       nvr_user, nvr_pass, demo_mode, is_active, updated_at
+                       nvr_user, nvr_pass, demo_mode, is_active, show_in_grid, updated_at
                 FROM camera_presets WHERE id = ?
                 """,
                 (camera_id,),
@@ -454,7 +474,10 @@ class Database:
             if row is None:
                 return None
             conn.execute("UPDATE camera_presets SET is_active = 0")
-            conn.execute("UPDATE camera_presets SET is_active = 1, updated_at = ? WHERE id = ?", (now, camera_id))
+            conn.execute(
+                "UPDATE camera_presets SET is_active = 1, updated_at = ? WHERE id = ?",
+                (now, camera_id),
+            )
             updates = {
                 "nvr_ip": row["nvr_ip"],
                 "nvr_rtsp_port": str(row["nvr_rtsp_port"]),
@@ -470,6 +493,62 @@ class Database:
                 [(k, v, now) for k, v in updates.items()],
             )
             return self._camera_row_to_dict(row, include_secret=True, force_active=True)
+
+    def set_camera_grid_visibility(self, camera_id: int, show_in_grid: bool) -> dict[str, Any] | None:
+        """Toggle whether a camera preset is displayed in the multi-camera monitor grid."""
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM camera_presets WHERE id = ?",
+                (camera_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE camera_presets SET show_in_grid = ?, updated_at = ? WHERE id = ?",
+                (1 if show_in_grid else 0, now, camera_id),
+            )
+            updated = conn.execute(
+                """
+                SELECT id, name, nvr_ip, nvr_rtsp_port, nvr_channel, nvr_subtype,
+                       nvr_user, nvr_pass, demo_mode, is_active, show_in_grid, updated_at
+                FROM camera_presets WHERE id = ?
+                """,
+                (camera_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._camera_row_to_dict(updated)
+
+    def update_active_camera_connection(self, settings: "Settings") -> int | None:
+        """Sync the active camera_presets row when NVR settings are saved directly."""
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM camera_presets WHERE is_active = 1 ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            cam_id = int(row["id"])
+            conn.execute(
+                """
+                UPDATE camera_presets
+                SET nvr_ip = ?, nvr_rtsp_port = ?, nvr_channel = ?, nvr_subtype = ?,
+                    nvr_user = ?, nvr_pass = ?, demo_mode = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    settings.nvr_ip,
+                    settings.nvr_rtsp_port,
+                    settings.nvr_channel,
+                    settings.nvr_subtype,
+                    settings.nvr_user,
+                    settings.nvr_pass,
+                    1 if settings.demo_mode else 0,
+                    now,
+                    cam_id,
+                ),
+            )
+            return cam_id
 
     def delete_camera(self, camera_id: int) -> bool:
         with self._lock, self._connect() as conn:
@@ -496,6 +575,7 @@ class Database:
             "has_nvr_pass": bool(row["nvr_pass"]),
             "demo_mode": bool(row["demo_mode"]),
             "is_active": force_active if force_active is not None else bool(row["is_active"]),
+            "show_in_grid": bool(row["show_in_grid"]),
             "updated_at": row["updated_at"],
         }
         if include_secret:
@@ -534,7 +614,7 @@ class Database:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, timestamp, display_time, channel, person_count,
+                SELECT id, timestamp, display_time, channel, camera_id, camera_name, person_count,
                        max_confidence, zone_enabled, source, snapshot_url
                 FROM events
                 ORDER BY created_at DESC
@@ -548,6 +628,8 @@ class Database:
                     "timestamp": r["timestamp"],
                     "display_time": r["display_time"],
                     "channel": r["channel"],
+                    "camera_id": r["camera_id"],
+                    "camera_name": r["camera_name"] or "",
                     "person_count": r["person_count"],
                     "max_confidence": r["max_confidence"],
                     "zone_enabled": bool(r["zone_enabled"]),
@@ -564,14 +646,16 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO events
-                    (id, timestamp, display_time, channel, person_count, max_confidence, zone_enabled, source, snapshot_url, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, timestamp, display_time, channel, camera_id, camera_name, person_count, max_confidence, zone_enabled, source, snapshot_url, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event["id"],
                     event["timestamp"],
                     event["display_time"],
                     int(event["channel"]),
+                    int(event["camera_id"]) if event.get("camera_id") is not None else None,
+                    str(event.get("camera_name", "")),
                     int(event["person_count"]),
                     float(event["max_confidence"]),
                     1 if event["zone_enabled"] else 0,

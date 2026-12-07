@@ -54,6 +54,8 @@
         <span class="status-text" id="pwaBadge">PWA: -</span>
         <span class="divider-v"></span>
         <span class="status-text" id="telegramBadge">TG: -</span>
+        <span class="divider-v"></span>
+        <span class="status-text mono" id="appClockBadge" title="Jam Aplikasi (sinkron CCTV)">--:--:--</span>
       </div>
 
       <button id="btnInstallPwa" class="btn btn-primary btn-sm hidden" type="button">Install App</button>
@@ -81,9 +83,24 @@
     <section class="panel">
       <div class="panel-head">
         <div>
-          <h2 class="panel-title">Live Viewport &amp; Zona ROI</h2>
+          <h2 class="panel-title">
+            Live Viewport &amp; Zona ROI
+            <span class="panel-sub mono" id="selectedCamBadge"></span>
+          </h2>
         </div>
         <div class="toolbar">
+          <select id="gridLayoutSelect" class="quick-select" title="Tata letak layar multi-camera">
+            <option value="auto">Layar: Otomatis</option>
+            <option value="1x1">Layar: 1×1 (Fokus)</option>
+            <option value="2x2">Layar: 2×2</option>
+            <option value="3x3">Layar: 3×3</option>
+          </select>
+          <div class="camera-picker-wrap">
+            <button id="btnCameraPicker" class="btn btn-sm" type="button">
+              Kamera (<span id="visibleCamCount">1</span>)
+            </button>
+            <div id="cameraPickerMenu" class="camera-picker-menu hidden"></div>
+          </div>
           <button id="btnDrawZone" class="btn btn-sm" type="button">Gambar Zona</button>
           <button id="btnFinishZone" class="btn btn-primary btn-sm hidden" type="button">Simpan Zona</button>
           <button id="btnCancelZone" class="btn btn-ghost btn-sm hidden" type="button">Batal</button>
@@ -93,16 +110,7 @@
         </div>
       </div>
 
-      <div class="video-stage" id="videoStage">
-        <img id="videoStream" src="/api/stream" alt="Live CCTV Stream" />
-        <canvas id="overlayCanvas"></canvas>
-        <div id="drawHint" class="draw-hint hidden">
-          Klik minimal 3 titik pada frame untuk menentukan area pantau, lalu tekan <b>Simpan Zona</b>.
-        </div>
-        <div id="streamOverlayMsg" class="stream-overlay hidden">
-          Menghubungkan ke NVR...
-        </div>
-      </div>
+      <div id="cameraGrid" class="camera-grid cols-1"></div>
 
       <div class="controls-strip">
         <label class="control-cell">

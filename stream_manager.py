@@ -10,7 +10,8 @@ import shutil
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import AsyncIterator
+from datetime import datetime
+from typing import AsyncIterator, Callable
 
 from PIL import Image, ImageDraw
 
@@ -39,11 +40,13 @@ class StreamManager:
         demo_mode: bool = False,
         target_fps: int = 8,
         output_width: int = 640,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.rtsp_url = rtsp_url
         self.demo_mode = demo_mode
         self.target_fps = target_fps
         self.output_width = output_width
+        self._now_fn = now_fn
 
         self.status = StreamStatus(state="demo" if demo_mode else "starting")
         self._latest_frame: bytes | None = None
@@ -232,13 +235,19 @@ class StreamManager:
         interval = 1.0 / max(1, self.target_fps)
         t = 0.0
         while not self._stop_event.is_set():
-            frame = render_demo_frame(t, self.status.width, self.status.height)
+            ts_str = self._now_fn().strftime("%Y-%m-%d %H:%M:%S") if self._now_fn else None
+            frame = render_demo_frame(t, self.status.width, self.status.height, ts_str=ts_str)
             self._publish_frame(frame)
             t += interval
             await asyncio.sleep(interval)
 
 
-def render_demo_frame(t: float, width: int = 640, height: int = 360) -> bytes:
+def render_demo_frame(
+    t: float,
+    width: int = 640,
+    height: int = 360,
+    ts_str: str | None = None,
+) -> bytes:
     """Draw a clean simulated CCTV frame with a moving figure."""
     img = Image.new("RGB", (width, height), (20, 24, 32))
     draw = ImageDraw.Draw(img)
@@ -262,9 +271,9 @@ def render_demo_frame(t: float, width: int = 640, height: int = 360) -> bytes:
     draw.line([cx + 8, head_y + 98, cx + 8 + swing, head_y + 148], fill=(45, 55, 75), width=9)
 
     # CCTV OSD overlay
-    ts_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    osd_ts = ts_str or time.strftime("%Y-%m-%d %H:%M:%S")
     draw.rectangle([10, 10, 320, 34], fill=(0, 0, 0))
-    draw.text((16, 15), f"CAM 07 (DEMO MODE)  {ts_str}", fill=(230, 240, 250))
+    draw.text((16, 15), f"CAM 07 (DEMO MODE)  {osd_ts}", fill=(230, 240, 250))
 
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=80)
