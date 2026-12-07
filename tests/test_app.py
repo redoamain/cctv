@@ -677,10 +677,25 @@ class TestServerIntegration(unittest.IsolatedAsyncioTestCase):
         # Both camera endpoints produce valid JPEG frames & MJPEG stream
         f1 = await self.client.get(f"/api/cameras/{cam1_id}/frame.jpg")
         f2 = await self.client.get(f"/api/cameras/{cam2_id}/frame.jpg")
+        f2_q = await self.client.get(f"/api/frame.jpg?camera_id={cam2_id}")
         self.assertEqual(f1.status, 200)
         self.assertEqual(f2.status, 200)
+        self.assertEqual(f2_q.status, 200)
         self.assertTrue((await f1.read()).startswith(b"\xff\xd8"))
         self.assertTrue((await f2.read()).startswith(b"\xff\xd8"))
+        self.assertTrue((await f2_q.read()).startswith(b"\xff\xd8"))
+
+        s2_q = await self.client.get(f"/api/stream?camera_id={cam2_id}")
+        self.assertEqual(s2_q.status, 200)
+        self.assertEqual(s2_q.headers.get("X-Accel-Buffering"), "no")
+        s2_chunk = await asyncio.wait_for(s2_q.content.readany(), timeout=2.0)
+        self.assertIn(b"--frame", s2_chunk)
+        s2_q.close()
+
+        idx_resp = await self.client.get("/")
+        self.assertEqual(idx_resp.headers.get("Cache-Control"), "no-cache")
+        js_resp = await self.client.get("/static/app.js")
+        self.assertEqual(js_resp.headers.get("Cache-Control"), "no-cache")
 
         # Configure distinct ROI zones per camera
         await self.client.post(

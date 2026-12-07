@@ -192,6 +192,18 @@ async def auth_middleware(
     return await handler(request)
 
 
+@web.middleware
+async def no_stale_cache_middleware(
+    request: web.Request, handler: Any
+) -> web.StreamResponse:
+    """Prevent browsers/PWAs from serving stale mismatched HTML, JS, or CSS."""
+    resp = await handler(request)
+    path = request.path
+    if path in {"/", "/admin", "/login"} or path.startswith("/static/"):
+        resp.headers.setdefault("Cache-Control", "no-cache")
+    return resp
+
+
 def create_app(
     settings: Settings | None = None,
     db: Database | None = None,
@@ -208,6 +220,7 @@ def create_app(
         legacy_events_file=EVENTS_FILE if db is None else None,
     )
     cfg = base_cfg.apply_db_dict(database.load_settings_dict())
+    database.update_active_camera_connection(cfg)
 
     runtime_cfg = config_store or RuntimeConfigStore(db=database)
     events = event_store or EventStore(db=database)
@@ -238,7 +251,10 @@ def create_app(
     if cfg.ai_mode == "server":
         detector.initialize()
 
-    app = web.Application(client_max_size=2 * 1024 * 1024, middlewares=[auth_middleware])
+    app = web.Application(
+        client_max_size=2 * 1024 * 1024,
+        middlewares=[no_stale_cache_middleware, auth_middleware],
+    )
     app[KEY_DB] = database
     app[KEY_STATE] = AppState(settings=cfg)
     app[KEY_RUNTIME_CFG] = runtime_cfg
@@ -809,12 +825,23 @@ async def _mjpeg_stream_response(
     return response
 
 
+def _resolve_stream_for_request(request: web.Request) -> StreamManager | None:
+    raw_cam_id = request.query.get("camera_id")
+    if raw_cam_id:
+        try:
+            cam_id = int(raw_cam_id)
+        except ValueError:
+            return None
+        return request.app[KEY_STREAMS].get(cam_id)
+    return request.app[KEY_STREAM]
+
+
 async def handle_latest_frame(request: web.Request) -> web.Response:
-    return _latest_frame_response(request.app[KEY_STREAM])
+    return _latest_frame_response(_resolve_stream_for_request(request))
 
 
 async def handle_mjpeg_stream(request: web.Request) -> web.StreamResponse:
-    return await _mjpeg_stream_response(request, request.app[KEY_STREAM])
+    return await _mjpeg_stream_response(request, _resolve_stream_for_request(request))
 
 
 async def handle_camera_latest_frame(request: web.Request) -> web.Response:

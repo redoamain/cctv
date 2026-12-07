@@ -266,7 +266,7 @@
       clearTimeout(state.snapshotFallbackTimer);
       state.snapshotFallbackTimer = setTimeout(() => {
         if (state.useSnapshotFallback && tileStates.has(state.cam.id)) {
-          state.imgEl.src = `/api/cameras/${state.cam.id}/frame.jpg?t=${Date.now()}`;
+          state.imgEl.src = `/api/frame.jpg?camera_id=${state.cam.id}&t=${Date.now()}`;
         }
       }, delayMs);
       return;
@@ -275,7 +275,7 @@
     state.streamRetryTimer = setTimeout(() => {
       state.streamRetryTimer = null;
       if (state.useSnapshotFallback || !tileStates.has(state.cam.id)) return;
-      state.imgEl.src = `/api/cameras/${state.cam.id}/stream?t=${Date.now()}`;
+      state.imgEl.src = `/api/stream?camera_id=${state.cam.id}&t=${Date.now()}`;
     }, delayMs);
   }
 
@@ -286,7 +286,7 @@
       clearTimeout(state.streamRetryTimer);
       state.streamRetryTimer = null;
     }
-    state.imgEl.src = `/api/cameras/${state.cam.id}/frame.jpg?t=${Date.now()}`;
+    state.imgEl.src = `/api/frame.jpg?camera_id=${state.cam.id}&t=${Date.now()}`;
   }
 
   function createTileState(cam) {
@@ -345,8 +345,6 @@
       intrusionTimer: null,
     };
 
-    imgEl.src = `/api/cameras/${cam.id}/stream?t=${Date.now()}`;
-
     imgEl.addEventListener("load", () => {
       if (imgEl.naturalWidth > 0) {
         state.streamFailCount = 0;
@@ -356,7 +354,7 @@
         clearTimeout(state.snapshotFallbackTimer);
         state.snapshotFallbackTimer = setTimeout(() => {
           if (state.useSnapshotFallback && tileStates.has(state.cam.id)) {
-            imgEl.src = `/api/cameras/${state.cam.id}/frame.jpg?t=${Date.now()}`;
+            imgEl.src = `/api/frame.jpg?camera_id=${state.cam.id}&t=${Date.now()}`;
           }
         }, 180);
       }
@@ -367,18 +365,20 @@
         clearTimeout(state.snapshotFallbackTimer);
         state.snapshotFallbackTimer = setTimeout(() => {
           if (state.useSnapshotFallback && tileStates.has(state.cam.id)) {
-            imgEl.src = `/api/cameras/${state.cam.id}/frame.jpg?t=${Date.now()}`;
+            imgEl.src = `/api/frame.jpg?camera_id=${state.cam.id}&t=${Date.now()}`;
           }
         }, 1000);
         return;
       }
       state.streamFailCount += 1;
-      if (state.streamFailCount >= 3) {
+      if (state.streamFailCount >= 2) {
         startTileSnapshotFallback(state);
       } else {
-        reloadTileVideo(state, 1500);
+        reloadTileVideo(state, 1200);
       }
     });
+
+    imgEl.src = `/api/stream?camera_id=${cam.id}&t=${Date.now()}`;
 
     tileEl.addEventListener("click", (evt) => {
       if (evt.target === state.focusBtn) return;
@@ -457,7 +457,7 @@
         if (state.zeroWidthTicks >= 2) {
           state.zeroWidthTicks = 0;
           state.streamFailCount += 1;
-          if (state.streamFailCount >= 3) {
+          if (state.streamFailCount >= 2) {
             startTileSnapshotFallback(state);
           } else {
             reloadTileVideo(state, 300);
@@ -1211,5 +1211,12 @@
     loadBrowserModel().then(detectLoop);
   }
 
-  init().catch(() => {});
+  init().catch((err) => {
+    console.error("Gagal inisialisasi monitor:", err);
+    if (els.cameraInfo) els.cameraInfo.textContent = "Gagal memuat aplikasi (cek console)";
+    if (els.streamBadge) {
+      els.streamBadge.textContent = "ERROR";
+      els.streamBadge.className = "status-text err";
+    }
+  });
 })();
